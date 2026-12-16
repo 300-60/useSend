@@ -39,17 +39,21 @@ export const DeleteDomain: React.FC<{ domain: Domain }> = ({ domain }) => {
 
   return (
     <DeleteResource
-      title="Delete domain"
+      title={
+        domain.sesImported ? "Remove domain from useSend" : "Delete domain"
+      }
       resourceName={domain.name}
       schema={domainSchema}
       isLoading={deleteDomainMutation.isPending}
       onConfirm={onDomainDelete}
       trigger={
         <Button variant="destructive" className="w-[150px]" size="sm">
-          Delete domain
+          {domain.sesImported ? "Remove domain" : "Delete domain"}
         </Button>
       }
-      confirmLabel="Delete domain"
+      confirmLabel={
+        domain.sesImported ? "Remove from useSend" : "Delete domain"
+      }
     />
   );
 };

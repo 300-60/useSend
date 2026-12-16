@@ -75,6 +75,7 @@ function createDomain(id: number, status: DomainStatus): Domain {
     errorMessage: null,
     subdomain: null,
     sesTenantId: null,
+    sesImported: false,
     isVerifying: status !== DomainStatus.SUCCESS,
     createdAt: new Date("2026-03-01T00:00:00.000Z"),
     updatedAt: new Date("2026-03-01T00:00:00.000Z"),

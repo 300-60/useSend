@@ -257,6 +257,7 @@ model Domain {
   errorMessage  String?
   subdomain     String?
   sesTenantId   String?
+  sesImported   Boolean      @default(false)
   isVerifying   Boolean      @default(false)
   createdAt     DateTime     @default(now())
   updatedAt     DateTime     @updatedAt

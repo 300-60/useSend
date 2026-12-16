@@ -8,18 +8,12 @@ export const DomainDnsRecordSchema = z.object({
     description: "DNS record type",
     example: "TXT",
   }),
-  name: z
-    .string()
-    .openapi({ description: "DNS record name", example: "mail" }),
-  value: z
-    .string()
-    .openapi({
-      description: "DNS record value",
-      example: "v=spf1 include:amazonses.com ~all",
-    }),
-  ttl: z
-    .string()
-    .openapi({ description: "DNS record TTL", example: "Auto" }),
+  name: z.string().openapi({ description: "DNS record name", example: "mail" }),
+  value: z.string().openapi({
+    description: "DNS record value",
+    example: "v=spf1 include:amazonses.com ~all",
+  }),
+  ttl: z.string().openapi({ description: "DNS record TTL", example: "Auto" }),
   priority: z
     .string()
     .nullish()
@@ -39,6 +33,7 @@ export const DomainSchema = z.object({
   teamId: z.number().openapi({ description: "The ID of the team", example: 1 }),
   status: DomainStatusSchema,
   region: z.string().default("us-east-1"),
+  sesImported: z.boolean().default(false),
   clickTracking: z.boolean().default(false),
   openTracking: z.boolean().default(false),
   publicKey: z.string(),

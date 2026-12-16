@@ -116,6 +116,13 @@ export default function DomainItemPage({
 
           <div className=" border rounded-lg p-4 shadow">
             <p className="font-semibold text-xl">DNS records</p>
+            {domainQuery.data?.sesImported && (
+              <p className="text-sm mt-2">
+                Existing SES identity: DNS and signing settings are managed
+                outside useSend and are not modified here. Consult AWS SES for
+                the authoritative records.
+              </p>
+            )}
             <Table className="mt-2">
               <TableHeader className="">
                 <TableRow className="">
@@ -154,7 +161,9 @@ export default function DomainItemPage({
                         />
                       </TableCell>
                       <TableCell className="">{record.ttl}</TableCell>
-                      <TableCell className="">{record.priority ?? ""}</TableCell>
+                      <TableCell className="">
+                        {record.priority ?? ""}
+                      </TableCell>
                       <TableCell className="">
                         <DnsVerificationStatus status={record.status} />
                       </TableCell>
@@ -248,7 +257,9 @@ const DomainSettings: React.FC<{ domain: DomainResponse }> = ({ domain }) => {
   );
 };
 
-const DnsVerificationStatus: React.FC<{ status: DomainStatus }> = ({ status }) => {
+const DnsVerificationStatus: React.FC<{ status: DomainStatus }> = ({
+  status,
+}) => {
   let badgeColor = "bg-gray/10 text-gray border-gray/10"; // Default color
   switch (status) {
     case DomainStatus.SUCCESS:

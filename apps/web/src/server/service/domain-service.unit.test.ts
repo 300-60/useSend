@@ -106,6 +106,7 @@ function createDomain(overrides: Partial<Domain> = {}): Domain {
     errorMessage: null,
     subdomain: null,
     sesTenantId: null,
+    sesImported: false,
     isVerifying: true,
     createdAt: new Date("2026-03-01T00:00:00.000Z"),
     updatedAt: new Date("2026-03-01T00:00:00.000Z"),
@@ -184,6 +185,32 @@ describe("domain-service", () => {
     expect(wasLastNotifiedStatusStored()).toBe(true);
     expect(result.status).toBe(DomainStatus.SUCCESS);
     expect(result.hasEverVerified).toBe(true);
+  });
+
+  it("stops verifying an imported identity that uses SES default MAIL FROM", async () => {
+    const domain = createDomain({
+      sesImported: true,
+      status: DomainStatus.SUCCESS,
+    });
+    mockRedis.mget.mockResolvedValue([null, null, "1"]);
+    mockGetDomainIdentity.mockResolvedValue({
+      VerificationStatus: DomainStatus.SUCCESS,
+      DkimAttributes: { Status: DomainStatus.SUCCESS },
+    });
+    mockDb.domain.update.mockResolvedValue(
+      createDomain({
+        sesImported: true,
+        status: DomainStatus.SUCCESS,
+        isVerifying: false,
+      }),
+    );
+    const result = await refreshDomainVerification(domain);
+    expect(mockDb.domain.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ isVerifying: false, spfDetails: null }),
+      }),
+    );
+    expect(result.dnsRecords).toEqual([]);
   });
 
   it("sends one failure email and stops polling on terminal failure", async () => {

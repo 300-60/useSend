@@ -7,8 +7,12 @@ import {
   domainProcedure,
 } from "~/server/api/trpc";
 import { db } from "~/server/db";
+import { env } from "~/env";
+import { isPlatformAdmin } from "~/server/platform-admin";
+import { TRPCError } from "@trpc/server";
 import {
   createDomain,
+  importExistingDomain,
   deleteDomain,
   getDomain,
   getDomains,
@@ -34,7 +38,29 @@ export const domainRouter = createTRPCRouter({
         ctx.team.id,
         input.name,
         input.region,
-        ctx.team.sesTenantId ?? undefined
+        ctx.team.sesTenantId ?? undefined,
+      );
+    }),
+
+  canImportExisting: teamProcedure.query(
+    async ({ ctx }) =>
+      !env.NEXT_PUBLIC_IS_CLOUD && (await isPlatformAdmin(ctx.session.user)),
+  ),
+
+  importExisting: teamProcedure
+    .input(z.object({ name: z.string(), region: sesRegionSchema }))
+    .mutation(async ({ ctx, input }) => {
+      if (
+        env.NEXT_PUBLIC_IS_CLOUD ||
+        !(await isPlatformAdmin(ctx.session.user))
+      ) {
+        throw new TRPCError({ code: "FORBIDDEN" });
+      }
+      return importExistingDomain(
+        ctx.team.id,
+        input.name,
+        input.region,
+        ctx.team.sesTenantId ?? undefined,
       );
     }),
 
@@ -58,7 +84,7 @@ export const domainRouter = createTRPCRouter({
       z.object({
         clickTracking: z.boolean().optional(),
         openTracking: z.boolean().optional(),
-      })
+      }),
     )
     .mutation(async ({ input }) => {
       return updateDomain(input.id, {
@@ -100,6 +126,6 @@ export const domainRouter = createTRPCRouter({
         text: "hello,\n\nuseSend is the best open source sending platform\n\ncheck out https://usesend.com",
         html: "<p>hello,</p><p>useSend is the best open source sending platform<p><p>check out <a href='https://usesend.com'>usesend.com</a>",
       });
-    }
+    },
   ),
 });

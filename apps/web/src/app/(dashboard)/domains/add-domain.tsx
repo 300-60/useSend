@@ -54,6 +54,9 @@ export default function AddDomain() {
   const { openModal } = useUpgradeModalStore((s) => s.action);
 
   const addDomainMutation = api.domain.createDomain.useMutation();
+  const importMutation = api.domain.importExisting.useMutation();
+  const canImport = api.domain.canImportExisting.useQuery();
+  const [importExisting, setImportExisting] = useState(false);
 
   const domainForm = useForm<z.infer<typeof domainSchema>>({
     resolver: zodResolver(domainSchema),
@@ -93,7 +96,7 @@ export default function AddDomain() {
       return;
     }
 
-    addDomainMutation.mutate(
+    (importExisting ? importMutation : addDomainMutation).mutate(
       {
         name: values.domain,
         region: singleRegion ?? values.region ?? "",
@@ -107,7 +110,7 @@ export default function AddDomain() {
         onError: async (error) => {
           toast.error(error.message);
         },
-      }
+      },
     );
   }
 
@@ -133,7 +136,11 @@ export default function AddDomain() {
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Add a new domain</DialogTitle>
+          <DialogTitle>
+            {importExisting
+              ? "Import an existing SES domain"
+              : "Add a new domain"}
+          </DialogTitle>
         </DialogHeader>
         <div className="py-2">
           <Form {...domainForm}>
@@ -141,6 +148,30 @@ export default function AddDomain() {
               onSubmit={domainForm.handleSubmit(onDomainAdd)}
               className="space-y-8"
             >
+              {canImport.data && (
+                <div className="flex gap-3">
+                  <Button
+                    type="button"
+                    variant={!importExisting ? "default" : "outline"}
+                    onClick={() => setImportExisting(false)}
+                  >
+                    Create new
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={importExisting ? "default" : "outline"}
+                    onClick={() => setImportExisting(true)}
+                  >
+                    Import existing SES domain
+                  </Button>
+                </div>
+              )}
+              {importExisting && (
+                <p className="text-sm">
+                  The verified SES identity and its DNS remain unchanged. This
+                  links it to your current team.
+                </p>
+              )}
               <FormField
                 control={domainForm.control}
                 name="domain"
@@ -204,10 +235,16 @@ export default function AddDomain() {
                   className=" w-[100px]"
                   type="submit"
                   disabled={
-                    addDomainMutation.isPending || limitsQuery.isLoading
+                    addDomainMutation.isPending ||
+                    importMutation.isPending ||
+                    limitsQuery.isLoading
                   }
                 >
-                  {addDomainMutation.isPending ? "Adding..." : "Add"}
+                  {addDomainMutation.isPending || importMutation.isPending
+                    ? "Adding..."
+                    : importExisting
+                      ? "Import"
+                      : "Add"}
                 </Button>
               </div>
             </form>

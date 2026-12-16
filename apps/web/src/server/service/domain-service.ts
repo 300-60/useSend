@@ -57,6 +57,9 @@ function parseDomainStatus(status?: string | null): DomainStatus {
 }
 
 function buildDnsRecords(domain: Domain): DomainDnsRecord[] {
+  // SES remains authoritative. Never suggest fabricated DNS changes for imported identities.
+  if (domain.sesImported) return [];
+
   const subdomainSuffix = domain.subdomain ? `.${domain.subdomain}` : "";
   const mailDomain = `mail${subdomainSuffix}`;
   const dkimSelector = domain.dkimSelector ?? "usesend";
@@ -456,6 +459,67 @@ async function createDomainUnlocked(
   return withDnsRecords(domain);
 }
 
+/** Link a verified SES domain without changing SES or its DNS settings.
+ * Only a platform administrator may invoke this for an explicitly selected team.
+ */
+export async function importExistingDomain(
+  teamId: number,
+  name: string,
+  region: string,
+  sesTenantId?: string,
+) {
+  return withPlanLimitLock(teamId, "domain", async () => {
+    const normalized = name.trim().toLowerCase();
+    const parsed = tldts.parse(normalized);
+    if (
+      !parsed.domain ||
+      parsed.hostname !== normalized ||
+      normalized.includes("@")
+    ) {
+      throw new Error("Invalid domain");
+    }
+    // Import cannot safely grant an SES tenant access without mutating SES.
+    if (sesTenantId)
+      throw new Error("Import for SES tenant teams is not supported");
+    if (!(await SesSettingsService.getSetting(region)))
+      throw new Error("Ses setting not found");
+    const { isLimitReached, reason } =
+      await LimitService.checkDomainLimit(teamId);
+    if (isLimitReached)
+      throw new UnsendApiError({
+        code: "FORBIDDEN",
+        message: reason ?? "Domain limit reached",
+      });
+    const identity = await ses.getDomainIdentity(normalized, region);
+    if (
+      identity.IdentityType !== "DOMAIN" ||
+      identity.VerifiedForSendingStatus !== true ||
+      identity.VerificationStatus !== "SUCCESS"
+    ) {
+      throw new Error(
+        "SES domain identity must exist and be verified for sending in this region",
+      );
+    }
+    const domain = await db.domain.create({
+      data: {
+        name: normalized,
+        teamId,
+        region,
+        publicKey: "",
+        dkimSelector: null,
+        subdomain: tldts.getSubdomain(normalized),
+        sesImported: true,
+        status: DomainStatus.SUCCESS,
+        dkimStatus: identity.DkimAttributes?.Status ?? null,
+        spfDetails: identity.MailFromAttributes?.MailFromDomainStatus ?? null,
+        isVerifying: false,
+      },
+    });
+    await emitDomainEvent(domain, "domain.created");
+    return withDnsRecords(domain);
+  });
+}
+
 export async function getDomain(id: number, teamId: number) {
   let domain = await db.domain.findUnique({
     where: {
@@ -523,11 +587,12 @@ export async function refreshDomainVerification(
       status: verificationStatus,
       errorMessage: verificationError,
       dmarcAdded: Boolean(dmarcRecord),
-      isVerifying: shouldContinueVerifying(
-        verificationStatus,
-        dkimStatus,
-        spfDetails,
-      ),
+      // Imported identities may legitimately use the default SES MAIL FROM.
+      // Its absence must not cause perpetual verification polling.
+      isVerifying: domain.sesImported
+        ? verificationStatus !== DomainStatus.SUCCESS &&
+          verificationStatus !== DomainStatus.FAILED
+        : shouldContinueVerifying(verificationStatus, dkimStatus, spfDetails),
     },
   });
 
@@ -629,14 +694,15 @@ export async function deleteDomain(id: number) {
     throw new Error("Domain not found");
   }
 
-  const deleted = await ses.deleteDomain(
-    domain.name,
-    domain.region,
-    domain.sesTenantId ?? undefined,
-  );
-
-  if (!deleted) {
-    throw new Error("Error in deleting domain");
+  // Imported identities remain owned by the existing SES configuration.
+  // Removing one here only removes the local association and scoped keys.
+  if (!domain.sesImported) {
+    const deleted = await ses.deleteDomain(
+      domain.name,
+      domain.region,
+      domain.sesTenantId ?? undefined,
+    );
+    if (!deleted) throw new Error("Error in deleting domain");
   }
 
   // API keys restricted to this domain would otherwise fall back to

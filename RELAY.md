@@ -65,3 +65,32 @@ The tests exercise parsing, SMTP responses, routing, receipt consistency, MIME g
 4. For rollback, pause submission and reconcile pending jobs before restoring the matched pair. Do not replay a message of uncertain outcome without independent confirmation. Do not carry signed jobs into unmodified workers.
 
 A complete recovery also needs the receipt journal, queue state, deduplication state, routing configuration and protected secrets. Rehearse restoration with synthetic data. These tests do not establish production readiness or exactly-once delivery.
+
+## Independent journal for private SMTP
+
+For a dedicated private SMTP worker, configure both the envelope key and
+`USESEND_SMTP_JOURNAL`. The latter points at a read-only directory containing
+an HTTPS URL in `endpoint`, a trust anchor in `ca.pem` and a mutually
+authenticated client identity in `client.pem` and `client.key`. Keep those
+files outside the repository. Enforce both settings in the supervisor.
+Unset journal configuration preserves the previous behaviour.
+
+The endpoint accepts one JSON POST per operation and returns a JSON proof.
+See [the reference state machine](scripts/smtp-journal/journal.py) and
+run `python3 -B -m unittest discover scripts/smtp-journal`. Supply a private
+HTTPS handler and a strongly consistent store with atomic create-if-absent.
+Authenticate the caller, separate deployments, validate an independent
+storage identity before allowing new claims, and reject incomplete reads.
+Keep the entire history beyond the oldest restorable snapshot. Never
+initialise an empty journal during recovery. Seed or block historical keys
+before enabling this mode.
+
+Only durable private SMTP jobs with stable keys and matching payloads are
+eligible. Configure other workloads separately. A duplicate with a matching
+row recovers the provider receipt. A different row using that key, an
+uncertain response, a missing key, or unavailable evidence leaves the
+message delayed. Review the provider evidence before any intervention.
+A receipt establishes acceptance only. Delivery events need their own
+reconciliation. A message missing from the snapshot cannot be reconstructed
+from fingerprints. A simultaneous loss or rollback of the independent
+journal and the database requires an offline reconciliation.

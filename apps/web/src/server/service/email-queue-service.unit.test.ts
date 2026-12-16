@@ -3,6 +3,7 @@ import type { Processor } from "bullmq";
 
 const {
   mockDb,
+  mockReservation,
   mockLogger,
   mockQueueAdd,
   mockQueueAddBulk,
@@ -11,6 +12,7 @@ const {
   mockGetConfigurationSetName,
   workers,
 } = vi.hoisted(() => ({
+  mockReservation: vi.fn(),
   mockDb: {
     sesSetting: { findMany: vi.fn() },
     email: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
@@ -37,6 +39,7 @@ const {
   }>,
 }));
 
+vi.mock("./smtp-journal", () => ({ reserveDelivery: mockReservation }));
 vi.mock("bullmq", () => ({
   UnrecoverableError: class UnrecoverableError extends Error {},
   Queue: class {
@@ -205,6 +208,77 @@ describe("EmailQueueService send retries", () => {
     afterEach(() => vi.unstubAllEnvs());
 
     const run = () => process({ attemptsMade: 0, attempts: 3 });
+    describe("independent SMTP journal", () => {
+      beforeEach(() => vi.stubEnv("USESEND_SMTP_JOURNAL", "/run/example"));
+      it("restores a provider receipt from outside the SQL snapshot without sending", async () => {
+        const finish = vi.fn();
+        mockReservation.mockResolvedValueOnce({
+          receipt: "older-acceptance",
+          finish,
+        });
+        await run();
+        expect(mockSendRawEmail).not.toHaveBeenCalled();
+        expect(finish).not.toHaveBeenCalled();
+        expect(mockDb.email.updateMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ sesEmailId: "older-acceptance" }),
+          }),
+        );
+      });
+      it("holds unknown or conflicting attempts", async () => {
+        mockReservation.mockRejectedValueOnce(new Error("offline"));
+        await run();
+        expect(mockSendRawEmail).not.toHaveBeenCalled();
+        expect(mockDb.emailEvent.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ status: "DELIVERY_DELAYED" }),
+          }),
+        );
+      });
+      it("requires a durable release before a retry", async () => {
+        const finish = vi.fn().mockRejectedValueOnce(new Error("offline"));
+        mockReservation.mockResolvedValueOnce({ finish });
+        mockSendRawEmail.mockRejectedValueOnce(throttleError);
+        await run();
+        expect(finish).toHaveBeenCalledWith("release");
+        expect(mockDb.email.updateMany).toHaveBeenCalledTimes(1);
+      });
+      it("persists acceptance outside SQL before recording the receipt locally", async () => {
+        const finish = vi.fn().mockResolvedValue(undefined);
+        mockReservation.mockResolvedValueOnce({ finish });
+        mockSendRawEmail.mockResolvedValueOnce("receipt");
+        await run();
+        expect(finish).toHaveBeenCalledWith("accepted", "receipt");
+        expect(finish.mock.invocationCallOrder[0]).toBeLessThan(
+          mockDb.email.updateMany.mock.invocationCallOrder[1]!,
+        );
+      });
+      it("retains the local receipt on lost acknowledgement from the journal", async () => {
+        const finish = vi.fn().mockRejectedValue(new Error("timeout"));
+        mockReservation.mockResolvedValueOnce({ finish });
+        mockSendRawEmail.mockResolvedValueOnce("receipt");
+        await run();
+        expect(mockDb.email.updateMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ sesEmailId: "receipt" }),
+          }),
+        );
+        expect(mockSendRawEmail).toHaveBeenCalledTimes(1);
+      });
+      it("never releases an ambiguous send", async () => {
+        const finish = vi.fn();
+        mockReservation.mockResolvedValueOnce({ finish });
+        mockSendRawEmail.mockRejectedValueOnce(new Error("timeout"));
+        await run();
+        expect(finish).not.toHaveBeenCalled();
+        expect(mockDb.email.updateMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            data: { latestStatus: "DELIVERY_DELAYED" },
+          }),
+        );
+      });
+    });
+
     it.each([
       "disconnect",
       "no ID",

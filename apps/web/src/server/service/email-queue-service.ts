@@ -1,3 +1,4 @@
+import { reserveDelivery, type Permit } from "./smtp-journal";
 import { definitiveRejection, refusedBeforeSend } from "../aws/delivery-retry";
 import { Queue, UnrecoverableError, Worker } from "bullmq";
 import { env } from "~/env";
@@ -496,6 +497,7 @@ async function executeEmail(job: QueueEmailJob) {
   let accepted = false;
   let claiming = false;
   let savingReceipt = false;
+  let permit: Permit | undefined;
   try {
     // Check limits right before sending (cloud-only)
     const limitCheck = await LimitService.checkEmailLimit(
@@ -542,32 +544,87 @@ async function executeEmail(job: QueueEmailJob) {
       });
       if (!claim.count) return;
       claiming = false;
+      const directory = process.env.USESEND_SMTP_JOURNAL;
+      if (directory !== undefined) {
+        try {
+          if (!directory || content || isBulk)
+            throw new Error("Expected a durable SMTP message");
+          permit = await reserveDelivery(directory, email);
+        } catch {
+          // No transport request. Keep the durable SQL hold even if logging fails.
+          await db
+            .$transaction(async (tx) => {
+              const held = await tx.email.updateMany({
+                where: pending,
+                data: { latestStatus: "DELIVERY_DELAYED" },
+              });
+              if (held.count)
+                await tx.emailEvent.create({
+                  data: {
+                    emailId: email.id,
+                    teamId: email.teamId,
+                    status: "DELIVERY_DELAYED",
+                    data: {
+                      delayType: "ProviderReceiptPending",
+                      reason: "journal-hold",
+                      delayedRecipients: [],
+                    },
+                  },
+                });
+            })
+            .catch(() =>
+              logger.error(
+                { emailId: email.id },
+                "Failed to record SMTP journal hold",
+              ),
+            );
+          logger.warn(
+            { emailId: email.id },
+            "SMTP journal hold, review required",
+          );
+          return;
+        }
+      }
     }
-    sending = true;
-    const messageId = await sendRawEmail({
-      to: email.to,
-      from: email.from,
-      subject,
-      replyTo: email.replyTo ?? undefined,
-      bcc: email.bcc,
-      cc: email.cc,
-      text,
-      html,
-      region: domain?.region ?? env.AWS_DEFAULT_REGION,
-      configurationSetName,
-      attachments: attachments.length > 0 ? attachments : undefined,
-      unsubUrl,
-      isBulk,
-      inReplyToMessageId,
-      emailId: email.id,
-      sesTenantId: domain?.sesTenantId,
-      headers: customHeaders,
-    });
+    sending = !permit?.receipt;
+    const messageId =
+      permit?.receipt ??
+      (await sendRawEmail({
+        to: email.to,
+        from: email.from,
+        subject,
+        replyTo: email.replyTo ?? undefined,
+        bcc: email.bcc,
+        cc: email.cc,
+        text,
+        html,
+        region: domain?.region ?? env.AWS_DEFAULT_REGION,
+        configurationSetName,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        unsubUrl,
+        isBulk,
+        inReplyToMessageId,
+        emailId: email.id,
+        sesTenantId: domain?.sesTenantId,
+        headers: customHeaders,
+      }));
 
     sending = false;
     accepted = true;
     if (typeof messageId !== "string" || !messageId.trim())
       throw new Error("Missing provider receipt");
+    if (permit && !permit.receipt) {
+      // The external reservation remains a hard stop if receipt recording fails.
+      // Preserve a known receipt in SQL even in that case.
+      await permit
+        .finish("accepted", messageId)
+        .catch(() =>
+          logger.error(
+            { emailId: email.id },
+            "SMTP proof incomplete, reconcile receipt",
+          ),
+        );
+    }
     logger.info(
       { emailId: email.id, sesEmailId: messageId },
       `[EmailQueueService]: Email sent`,
@@ -615,6 +672,17 @@ async function executeEmail(job: QueueEmailJob) {
         (refusal || throttle) &&
         job.attemptsMade + 1 < attempts
       ) {
+        if (permit) {
+          try {
+            await permit.finish("release");
+          } catch {
+            logger.warn(
+              { emailId: email.id },
+              "SMTP retry held, release unconfirmed",
+            );
+            return;
+          }
+        }
         const reset = await db.email.updateMany({
           where: pending,
           data: { latestStatus: "QUEUED" },
@@ -624,6 +692,15 @@ async function executeEmail(job: QueueEmailJob) {
       } else {
         const rejected =
           !accepted && (refusal || throttle || definitiveRejection(error));
+        if (rejected && permit)
+          await permit
+            .finish("refused")
+            .catch(() =>
+              logger.warn(
+                { emailId: email.id },
+                "SMTP rejection proof incomplete",
+              ),
+            );
         const status = rejected ? "FAILED" : "DELIVERY_DELAYED";
         const data = rejected
           ? { error: "Provider refused submission" }

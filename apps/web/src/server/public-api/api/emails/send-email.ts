@@ -3,6 +3,9 @@ import { PublicAPIApp } from "~/server/public-api/hono";
 import { sendEmail } from "~/server/service/email-service";
 import { emailSchema } from "../../schemas/email-schema";
 import { IdempotencyService } from "~/server/service/idempotency-service";
+import { canonicalizePayload } from "~/server/utils/idempotency";
+import { renderEnvelope } from "~/server/aws/relay-envelope";
+import { UnsendApiError } from "../../api-error";
 
 const route = createRoute({
   method: "post",
@@ -65,6 +68,52 @@ function send(app: PublicAPIApp) {
     };
 
     const idemKey = c.req.header("Idempotency-Key") ?? undefined;
+
+    if (
+      process.env.USESEND_SMTP_ENVELOPE_KEY &&
+      clientPayload.headers?.["X-UseSend-Envelope-V1"]
+    ) {
+      // Only immediate, authenticated SMTP traffic uses this ledger. Check
+      // permissions and the signed envelope even on a duplicate request.
+      if (
+        clientPayload.scheduledAt ||
+        clientPayload.templateId ||
+        !Array.isArray(clientPayload.to) ||
+        clientPayload.cc ||
+        clientPayload.bcc ||
+        (idemKey && !/^smtp-v1-[a-f0-9]{64}$/.test(idemKey))
+      )
+        throw new UnsendApiError({
+          code: "BAD_REQUEST",
+          message: "Invalid SMTP submission",
+        });
+      try {
+        renderEnvelope({
+          from: clientPayload.from,
+          to: clientPayload.to,
+          headers: clientPayload.headers,
+        });
+      } catch {
+        throw new UnsendApiError({
+          code: "BAD_REQUEST",
+          message: "Invalid SMTP envelope",
+        });
+      }
+      const { bodyHash } = canonicalizePayload(clientPayload);
+      const email = await sendEmail({
+        ...clientPayload,
+        teamId: team.id,
+        apiKeyId: team.apiKeyId,
+        smtpReceipt: { key: idemKey, bodyHash },
+      });
+      // Best effort for a rolling downgrade. Never trust cached IDs here.
+      if (idemKey)
+        void IdempotencyService.setResult(team.id, idemKey, {
+          bodyHash,
+          emailIds: [email.id],
+        }).catch(() => {});
+      return c.json({ emailId: email.id });
+    }
 
     const result = await IdempotencyService.withIdempotency<
       typeof clientPayload,

@@ -326,6 +326,7 @@ model Email {
   inReplyToId  String?
   headers      String?
   team         Team         @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  smtpSubmission SmtpSubmission?
   emailEvents  EmailEvent[]
 
   @@index([campaignId, contactId])
@@ -335,6 +336,19 @@ model Email {
   @@index([teamId, createdAt(sort: Desc)])
   // The same, filtered by domain (domain-restricted API keys, domain filter).
   @@index([teamId, domainId, createdAt(sort: Desc)])
+}
+
+// A receipt and outbox entry for the private SMTP adapter only.
+model SmtpSubmission {
+  emailId      String  @id
+  teamId       Int
+  keyHash      String?
+  bodyHash     String
+  dispatchHash String?
+  region       String
+  email        Email   @relation(fields: [emailId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, keyHash])
 }
 
 model CampaignEmail {

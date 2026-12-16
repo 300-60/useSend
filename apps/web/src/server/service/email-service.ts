@@ -1,3 +1,4 @@
+import { persistSubmission, type SmtpReceipt } from "./smtp-submission";
 import { EmailContent } from "~/types";
 import { db } from "../db";
 import { UnsendApiError } from "~/server/public-api/api-error";
@@ -40,7 +41,7 @@ async function checkIfValidEmail(emailId: string) {
 
 export const replaceVariables = (
   text: string,
-  variables: Record<string, string>
+  variables: Record<string, string>,
 ) => {
   return Object.keys(variables).reduce((accum, key) => {
     // Plain string split/join so keys and values are always treated literally
@@ -52,7 +53,7 @@ type LoadedTemplate = { subject: string; renderer: EmailRenderer };
 
 async function loadTeamTemplate(
   templateId: string,
-  teamId: number
+  teamId: number,
 ): Promise<LoadedTemplate> {
   const template = await db.template.findUnique({
     where: { id: templateId, teamId },
@@ -73,7 +74,7 @@ async function loadTeamTemplate(
 
 async function renderTemplate(
   template: LoadedTemplate,
-  variables: Record<string, string> = {}
+  variables: Record<string, string> = {},
 ) {
   // {{}} for link replacements
   const modifiedVariables = {
@@ -83,7 +84,7 @@ async function renderTemplate(
         acc[`{{${key}}}`] = variables[key] || "";
         return acc;
       },
-      {} as Record<string, string>
+      {} as Record<string, string>,
     ),
   };
 
@@ -109,7 +110,8 @@ export async function sendEmail(
      * self-hosted sends under a team, so the team can't read them back.
      */
     storeBody?: boolean;
-  }
+    smtpReceipt?: SmtpReceipt;
+  },
 ) {
   const {
     to,
@@ -130,6 +132,9 @@ export async function sendEmail(
     headers,
     storeBody = true,
   } = emailContent;
+  const receipt = emailContent.smtpReceipt;
+  if (receipt && (!storeBody || scheduledAt || !apiKeyId))
+    throw new Error("Invalid SMTP outbox request");
   let subject = subjectFromApiCall;
   let html = htmlFromApiCall;
 
@@ -171,18 +176,18 @@ export async function sendEmail(
 
   const suppressionResults = await SuppressionService.checkMultipleEmails(
     allEmailsToCheck,
-    teamId
+    teamId,
   );
 
   // Filter each field separately
   const filteredToEmails = toEmails.filter(
-    (email) => !suppressionResults[email]
+    (email) => !suppressionResults[email],
   );
   const filteredCcEmails = ccEmails.filter(
-    (email) => !suppressionResults[email]
+    (email) => !suppressionResults[email],
   );
   const filteredBccEmails = bccEmails.filter(
-    (email) => !suppressionResults[email]
+    (email) => !suppressionResults[email],
   );
 
   // Only block the email if all TO recipients are suppressed
@@ -192,38 +197,46 @@ export async function sendEmail(
         to,
         teamId,
       },
-      "All TO recipients are suppressed. No emails to send."
+      "All TO recipients are suppressed. No emails to send.",
     );
 
-    const email = await db.email.create({
-      data: {
-        to: toEmails,
-        from,
-        subject: subject as string,
-        teamId,
-        domainId: domain.id,
-        latestStatus: "SUPPRESSED",
-        apiId: apiKeyId,
-        text: storeBody ? text : undefined,
-        html: storeBody ? html : undefined,
-        cc: ccEmails.length > 0 ? ccEmails : undefined,
-        bcc: bccEmails.length > 0 ? bccEmails : undefined,
-        inReplyToId,
-      },
-    });
+    const saved = await persistSubmission(
+      teamId,
+      domain.region,
+      receipt,
+      async (tx) => {
+        const email = await tx.email.create({
+          data: {
+            to: toEmails,
+            from,
+            subject: subject as string,
+            teamId,
+            domainId: domain.id,
+            latestStatus: "SUPPRESSED",
+            apiId: apiKeyId,
+            text: storeBody ? text : undefined,
+            html: storeBody ? html : undefined,
+            cc: ccEmails.length > 0 ? ccEmails : undefined,
+            bcc: bccEmails.length > 0 ? bccEmails : undefined,
+            inReplyToId,
+          },
+        });
 
-    await db.emailEvent.create({
-      data: {
-        emailId: email.id,
-        status: "SUPPRESSED",
-        data: {
-          error: "All TO recipients are suppressed. No emails to send.",
-        },
-        teamId,
-      },
-    });
+        await tx.emailEvent.create({
+          data: {
+            emailId: email.id,
+            status: "SUPPRESSED",
+            data: {
+              error: "All TO recipients are suppressed. No emails to send.",
+            },
+            teamId,
+          },
+        });
 
-    return email;
+        return email;
+      },
+    );
+    return saved.email;
   }
 
   // Log if any CC/BCC emails were filtered out
@@ -234,7 +247,7 @@ export async function sendEmail(
         filteredCc: filteredCcEmails,
         teamId,
       },
-      "Some CC recipients were suppressed and filtered out."
+      "Some CC recipients were suppressed and filtered out.",
     );
   }
 
@@ -245,7 +258,7 @@ export async function sendEmail(
         filteredBcc: filteredBccEmails,
         teamId,
       },
-      "Some BCC recipients were suppressed and filtered out."
+      "Some BCC recipients were suppressed and filtered out.",
     );
   }
 
@@ -281,30 +294,47 @@ export async function sendEmail(
     ? Math.max(0, scheduledAtDate.getTime() - Date.now())
     : undefined;
 
-  const email = await db.email.create({
-    data: {
-      to: filteredToEmails,
-      from,
-      subject: subject as string,
-      replyTo: replyTo
-        ? Array.isArray(replyTo)
-          ? replyTo
-          : [replyTo]
-        : undefined,
-      cc: filteredCcEmails.length > 0 ? filteredCcEmails : undefined,
-      bcc: filteredBccEmails.length > 0 ? filteredBccEmails : undefined,
-      text: storeBody ? text : undefined,
-      html: storeBody ? html : undefined,
-      teamId,
-      domainId: domain.id,
-      attachments: attachments ? JSON.stringify(attachments) : undefined,
-      scheduledAt: scheduledAtDate,
-      latestStatus: scheduledAtDate ? "SCHEDULED" : "QUEUED",
-      apiId: apiKeyId,
-      inReplyToId,
-      headers: headers ? JSON.stringify(headers) : undefined,
-    },
-  });
+  const { email, created } = await persistSubmission(
+    teamId,
+    domain.region,
+    receipt,
+    (tx) =>
+      tx.email.create({
+        data: {
+          to: filteredToEmails,
+          from,
+          subject: subject as string,
+          replyTo: replyTo
+            ? Array.isArray(replyTo)
+              ? replyTo
+              : [replyTo]
+            : undefined,
+          cc: filteredCcEmails.length > 0 ? filteredCcEmails : undefined,
+          bcc: filteredBccEmails.length > 0 ? filteredBccEmails : undefined,
+          text: storeBody ? text : undefined,
+          html: storeBody ? html : undefined,
+          teamId,
+          domainId: domain.id,
+          attachments: attachments ? JSON.stringify(attachments) : undefined,
+          scheduledAt: scheduledAtDate,
+          latestStatus: scheduledAtDate ? "SCHEDULED" : "QUEUED",
+          apiId: apiKeyId,
+          inReplyToId,
+          headers: headers ? JSON.stringify(headers) : undefined,
+        },
+      }),
+  );
+  if (!created) return email;
+  if (receipt) {
+    // A Redis connection may retry indefinitely. Once SQL commits, a queue
+    // outage must not turn SMTP acceptance into an ambiguous timeout.
+    void EmailQueueService.queueEmail(email.id, teamId, domain.region, true)
+      .catch(() => logger.warn(
+        { emailId: email.id },
+        "SMTP submission committed, queue publication deferred",
+      ));
+    return email;
+  }
 
   try {
     await EmailQueueService.queueEmail(
@@ -314,7 +344,7 @@ export async function sendEmail(
       true,
       undefined,
       delay,
-      storeBody ? undefined : { text, html }
+      storeBody ? undefined : { text, html },
     );
   } catch (error: any) {
     await db.emailEvent.create({

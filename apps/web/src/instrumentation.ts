@@ -12,10 +12,21 @@ export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs" && !initialized) {
     console.log("Registering instrumentation");
 
-    const { EmailQueueService } = await import(
-      "~/server/service/email-queue-service"
-    );
+    const { EmailQueueService } =
+      await import("~/server/service/email-queue-service");
     await EmailQueueService.init();
+    if (process.env.USESEND_SMTP_ENVELOPE_KEY) {
+      const { startSmtpReconciliation } =
+        await import("~/server/service/smtp-submission");
+      startSmtpReconciliation({
+        exists: async (region, id) =>
+          Boolean(
+            await EmailQueueService.transactionalQueue.get(region)?.getJob(id),
+          ),
+        add: (id, team, region) =>
+          EmailQueueService.queueEmail(id, team, region, true),
+      });
+    }
 
     /**
      * Send usage data to Stripe

@@ -397,3 +397,25 @@ describe("email-service templates", () => {
     });
   });
 });
+
+describe("private relay SQL handoff", () => {
+  it("returns the committed receipt even while Redis publication hangs", async () => {
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      email: { create: vi.fn().mockResolvedValue({ id: "fixture", teamId: 2, latestStatus: "QUEUED" }) },
+    };
+    Object.assign(mockDb, { $transaction: vi.fn().mockImplementation(fn => fn(tx)) });
+    mockDb.apiKey.findUnique.mockResolvedValue({ id: 1 });
+    mockValidateApiKeyDomainAccess.mockResolvedValue({ id: 2, region: "test" });
+    mockCheckMultipleEmails.mockResolvedValue({});
+    mockQueueEmail.mockReturnValue(new Promise(() => {}));
+    const result = await sendEmail({
+      teamId: 2, apiKeyId: 1, smtpReceipt: { key: "key", bodyHash: "hash" },
+      from: "a@from.test", to: ["b@to.test"], subject: "demo", text: "fixture",
+    });
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(mockQueueEmail).toHaveBeenCalledWith("fixture", 2, "test", true);
+    expect(result.id).toBe("fixture");
+  }, 2000);
+});

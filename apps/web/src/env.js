@@ -57,6 +57,8 @@ export const env = createEnv({
       .transform((str) => parseInt(str, 10)),
     FROM_EMAIL: z.string().optional(),
     ADMIN_EMAIL: z.string().optional(),
+    LOCAL_ADMIN_USERNAME: z.string().min(1).optional(),
+    LOCAL_ADMIN_PASSWORD_HASH: z.string().min(1).optional(),
     FOUNDER_EMAIL: z.string().optional(),
     DISCORD_WEBHOOK_URL: z.string().optional(),
     /** Bearer token for the internal admin API (/api/admin). The API is off when unset. */
@@ -134,6 +136,8 @@ export const env = createEnv({
     NEXT_PUBLIC_APP_VERSION: process.env.NEXT_PUBLIC_APP_VERSION,
     NEXT_PUBLIC_GIT_SHA: process.env.NEXT_PUBLIC_GIT_SHA,
     ADMIN_EMAIL: process.env.ADMIN_EMAIL,
+    LOCAL_ADMIN_USERNAME: process.env.LOCAL_ADMIN_USERNAME,
+    LOCAL_ADMIN_PASSWORD_HASH: process.env.LOCAL_ADMIN_PASSWORD_HASH,
     FOUNDER_EMAIL: process.env.FOUNDER_EMAIL,
     DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL,
     ADMIN_API_TOKEN: process.env.ADMIN_API_TOKEN || undefined,

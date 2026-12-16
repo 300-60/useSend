@@ -7,6 +7,8 @@ import {
 } from "next-auth";
 import { type Adapter, type AdapterUser } from "next-auth/adapters";
 import GitHubProvider from "next-auth/providers/github";
+import CredentialsProvider from "next-auth/providers/credentials";
+import { authorizeLocalAdmin, localAdminEnabled, localAdminVersion } from "~/server/local-admin-auth";
 import EmailProvider from "next-auth/providers/email";
 import GoogleProvider from "next-auth/providers/google";
 import { Provider } from "next-auth/providers/index";
@@ -127,6 +129,16 @@ declare module "next-auth" {
 function getProviders() {
   const providers: Provider[] = [];
 
+  // Local admin mode is intentionally exclusive: an operator must not
+  // accidentally change existing OAuth/email session semantics.
+  if (localAdminEnabled()) {
+    return [CredentialsProvider({
+      id: "local-admin", name: "Local administrator",
+      credentials: { username: { label: "Username", type: "text" }, password: { label: "Password", type: "password" } },
+      authorize: async (credentials) => authorizeLocalAdmin(credentials),
+    })];
+  }
+
   if (env.GITHUB_ID && env.GITHUB_SECRET) {
     providers.push(
       GitHubProvider({
@@ -181,22 +193,21 @@ function getProviders() {
  * @see https://next-auth.js.org/configuration/options
  */
 export const authOptions: NextAuthOptions = {
+  ...(localAdminEnabled() ? { session: { strategy: "jwt" as const, maxAge: 8 * 60 * 60 } } : {}),
   callbacks: {
     signIn: async ({ user, account }) =>
-      canRegisterSelfHostedUser(user.email, account),
-    session: async ({ session, user }) => ({
-      ...session,
-      user: {
-        ...session.user,
-        id: user.id,
-        isBetaUser: user.isBetaUser,
-        isAdmin: await isPlatformAdmin({
-          id: Number(user.id),
-          email: user.email,
-        }),
-        isWaitlisted: user.isWaitlisted,
-      },
-    }),
+      account?.provider === "local-admin" ? localAdminEnabled() : canRegisterSelfHostedUser(user.email, account),
+    jwt: async ({ token, user }) => {
+      if (!localAdminEnabled()) return token;
+      if (user) { token.localUserId = Number(user.id); token.localVersion = localAdminVersion(); }
+      if (token.localVersion !== localAdminVersion()) throw new Error("Local session expired");
+      return token;
+    },
+    session: async ({ session, user, token }) => {
+      const current = user ?? (localAdminEnabled() && typeof token?.localUserId === "number" ? await db.user.findUnique({ where: { id: token.localUserId } }) : null);
+      if (!current || (localAdminEnabled() && (current.email !== env.ADMIN_EMAIL || current.isWaitlisted))) throw new Error("Session unavailable");
+      return { ...session, user: { ...session.user, id: current.id, isBetaUser: current.isBetaUser, isAdmin: await isPlatformAdmin({ id: Number(current.id), email: current.email }), isWaitlisted: current.isWaitlisted } };
+    },
   },
   adapter: (() => {
     const prismaAdapter = PrismaAdapter(db);

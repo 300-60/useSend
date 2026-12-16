@@ -5,7 +5,7 @@ import Image from "next/image";
 import { z } from "zod";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { ClientSafeProvider, LiteralUnion, signIn } from "next-auth/react";
 import {
   Form,
@@ -68,6 +68,22 @@ export default function LoginPage({
   providers?: ClientSafeProvider[];
   isSignup?: boolean;
 }) {
+  const [localUsername, setLocalUsername] = useState("");
+  const [localPassword, setLocalPassword] = useState("");
+  const [localError, setLocalError] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const localProvider = providers?.find((provider) => provider.id === "local-admin");
+  async function onLocalSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setLocalBusy(true); setLocalError(false);
+    try {
+      const result = await signIn("local-admin", { username: localUsername, password: localPassword, redirect: false });
+      setLocalPassword("");
+      if (!result || result.error) { setLocalError(true); return; }
+      window.location.assign("/dashboard");
+    } catch { setLocalPassword(""); setLocalError(true); }
+    finally { setLocalBusy(false); }
+  }
+
   const [emailStatus, setEmailStatus] = useState<
     "idle" | "sending" | "success"
   >("idle");
@@ -164,7 +180,7 @@ export default function LoginPage({
           <p className="text-2xl text-center font-semibold">
             {isSignup ? "Create new account" : "Sign into useSend"}
           </p>
-          <p className="text-center mt-2 text-sm text-muted-foreground">
+          {!localProvider && <p className="text-center mt-2 text-sm text-muted-foreground">
             {isSignup ? "Already have an account?" : "New to useSend?"}
             <Link
               href={isSignup ? "/login" : "/signup"}
@@ -172,10 +188,18 @@ export default function LoginPage({
             >
               {isSignup ? "Sign in" : "Create new account"}
             </Link>
-          </p>
+          </p>}
         </div>
 
         <div className="flex flex-col gap-8 mt-8 border p-8 rounded-lg shadow">
+          {localProvider && <form onSubmit={onLocalSubmit} className="flex flex-col gap-4 w-[350px]">
+            <label htmlFor="local-username">Identifiant</label>
+            <Input id="local-username" autoComplete="username" value={localUsername} onChange={(e) => setLocalUsername(e.target.value)} required />
+            <label htmlFor="local-password">Mot de passe</label>
+            <Input id="local-password" type="password" autoComplete="current-password" value={localPassword} onChange={(e) => setLocalPassword(e.target.value)} required />
+            {localError && <p role="alert" className="text-sm text-destructive">Connexion impossible. Vérifie tes identifiants ou réessaie plus tard.</p>}
+            <Button type="submit" disabled={localBusy}>{localBusy ? "Connexion..." : "Se connecter"}</Button>
+          </form>}
           {authErrorMessage ? (
             <p
               role="alert"
@@ -186,7 +210,7 @@ export default function LoginPage({
           ) : null}
           {providers &&
             Object.values(providers).map((provider) => {
-              if (provider.type === "email") return null;
+              if (provider.type === "email" || provider.id === "local-admin") return null;
               return (
                 <Button
                   key={provider.id}

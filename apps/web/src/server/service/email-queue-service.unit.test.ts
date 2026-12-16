@@ -75,7 +75,11 @@ vi.mock("~/env", () => ({
 }));
 
 import { UnrecoverableError } from "bullmq";
-import { EmailQueueService, ThrottledSendError } from "./email-queue-service";
+import {
+  ConnectionRefusedBeforeSend,
+  EmailQueueService,
+  ThrottledSendError,
+} from "./email-queue-service";
 
 const email = {
   id: "email-1",
@@ -201,6 +205,70 @@ describe("EmailQueueService send retries", () => {
       expect.objectContaining({ emailId: email.id, attempt: 1, attempts: 3 }),
       expect.stringContaining("retry"),
     );
+  });
+
+  const refused = Object.assign(new Error("offline"), {
+    code: "ECONNREFUSED",
+    syscall: "connect",
+    $metadata: { attempts: 1 },
+  });
+  it("retries a refused first connection and completes after recovery", async () => {
+    mockSendRawEmail
+      .mockRejectedValueOnce(refused)
+      .mockResolvedValueOnce("recovered");
+    await expect(
+      process({ attemptsMade: 0, attempts: 3 }),
+    ).rejects.toBeInstanceOf(ConnectionRefusedBeforeSend);
+    expect(mockDb.email.update).not.toHaveBeenCalled();
+    await process({ attemptsMade: 1, attempts: 3 });
+    expect(mockDb.email.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ sesEmailId: "recovered" }),
+      }),
+    );
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+  });
+  it.each([
+    [refused, 2],
+    [{ ...refused, $metadata: { attempts: 2 } }, 0],
+    [{ ...refused, code: "ECONNRESET" }, 0],
+    [{ ...refused, syscall: "write" }, 0],
+    [{ ...refused, $metadata: undefined }, 0],
+  ] as const)(
+    "does not retry uncertain or exhausted sends %#",
+    async (error, attemptsMade) => {
+      mockSendRawEmail.mockRejectedValueOnce(error);
+      await process({ attemptsMade, attempts: 3 });
+      expect(mockDb.email.update).toHaveBeenCalledWith({
+        where: { id: email.id },
+        data: { latestStatus: "FAILED" },
+      });
+    },
+  );
+  it("never retries a connection refusal during post-send persistence", async () => {
+    mockSendRawEmail.mockResolvedValueOnce("accepted");
+    mockDb.email.update.mockRejectedValueOnce(refused);
+    await expect(
+      process({ attemptsMade: 0, attempts: 3 }),
+    ).rejects.toBeInstanceOf(UnrecoverableError);
+    expect(mockSendRawEmail).toHaveBeenCalledTimes(1);
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+  });
+  it("skips a previously recorded provider receipt after a restart", async () => {
+    mockDb.email.findUnique.mockResolvedValueOnce({
+      ...email,
+      sesEmailId: "delivered",
+    });
+    await process({ attemptsMade: 0, attempts: 3 });
+    expect(mockSendRawEmail).not.toHaveBeenCalled();
+  });
+  it("fails closed on an empty provider response", async () => {
+    mockSendRawEmail.mockResolvedValueOnce(undefined);
+    await expect(
+      process({ attemptsMade: 0, attempts: 3 }),
+    ).rejects.toBeInstanceOf(UnrecoverableError);
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+    expect(mockDb.email.update).not.toHaveBeenCalled();
   });
 
   it("doesn't retry a server error or dropped connection: SES may have accepted it", async () => {

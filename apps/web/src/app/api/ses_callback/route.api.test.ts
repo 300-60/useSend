@@ -88,7 +88,7 @@ function forgedNotification() {
     Type: "Notification",
     MessageId: "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
     TopicArn: TOPIC_ARN,
-    Message: '{"notificationType":"Bounce"}',
+    Message: '{"eventType":"Send","mail":{"messageId":"example"},"send":{}}',
     Timestamp: "2012-05-02T00:54:06.655Z",
     SignatureVersion: "2",
     Signature: "forged",
@@ -99,7 +99,7 @@ function forgedNotification() {
 
 beforeEach(() => {
   mockGetTopicArns.mockResolvedValue([TOPIC_ARN]);
-  mockQueue.mockResolvedValue(true);
+  mockQueue.mockResolvedValue({ id: "queue-job" });
   mockDb.sesSetting.findFirst.mockResolvedValue({ id: "setting_1" });
   mockDb.sesSetting.update.mockResolvedValue({ id: "setting_1" });
   state.signatureValid = false;
@@ -297,7 +297,7 @@ describe("ses_callback route", () => {
     expect(response.status).toBe(200);
     expect(mockQueue).toHaveBeenCalledWith({
       event: JSON.parse(message.Message),
-      messageId: message.MessageId,
+      messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
 
     vi.unstubAllGlobals();
@@ -321,5 +321,49 @@ describe("ses_callback route", () => {
     expect(mockQueue).not.toHaveBeenCalled();
 
     vi.unstubAllGlobals();
+  });
+});
+
+describe("receipt acknowledgements", () => {
+  beforeEach(() => {
+    state.signatureValid = true;
+    state.useRealValidator = false;
+  });
+  it("requests redelivery if the queue refuses or returns no receipt", async () => {
+    mockQueue
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(undefined);
+    expect((await postRequest(forgedNotification())).status).toBe(503);
+    expect((await postRequest(forgedNotification())).status).toBe(503);
+  });
+  it("rejects malformed events before queueing", async () => {
+    for (const Message of [
+      "{}",
+      "{",
+      JSON.stringify({ eventType: "Send", mail: { messageId: "id" } }),
+    ]) {
+      expect(
+        (await postRequest({ ...forgedNotification(), Message })).status,
+      ).toBe(400);
+    }
+    expect(mockQueue).not.toHaveBeenCalled();
+  });
+  it("deduplicates within a topic and maps rendering failures", async () => {
+    const n = {
+      ...forgedNotification(),
+      Message: JSON.stringify({
+        eventType: "Rendering Failure",
+        mail: { messageId: "example" },
+        failure: { errorMessage: "test" },
+      }),
+    };
+    const other = { ...n, TopicArn: n.TopicArn + "-other" };
+    mockGetTopicArns.mockResolvedValue([n.TopicArn, other.TopicArn]);
+    for (const v of [n, n, other])
+      expect((await postRequest(v)).status).toBe(200);
+    const [a, b, c] = mockQueue.mock.calls.map((args) => args[0]);
+    expect(a.messageId).toEqual(b.messageId);
+    expect(a.messageId).not.toEqual(c.messageId);
+    expect(a.event.renderingFailure.errorMessage).toBe("test");
   });
 });

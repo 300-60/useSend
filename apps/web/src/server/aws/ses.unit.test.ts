@@ -1,6 +1,10 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sendRawEmail } from "~/server/aws/ses";
+
+vi.mock("~/env", () => ({ env: {} }));
+afterEach(() => vi.unstubAllEnvs());
 
 function unfold(raw: string) {
   return raw.replace(/\r\n[ \t]+/g, " ");
@@ -65,6 +69,77 @@ describe("sendRawEmail", () => {
 
     expect(input.ConfigurationSetName).toBe("usesend-config");
     expect(input.TenantName).toBe("tenant-1");
+  });
+
+  function envelope(to: string[], cc: string[], rcpt: string[]) {
+    const key = randomBytes(32).toString("hex");
+    vi.stubEnv("USESEND_SMTP_ENVELOPE_KEY", key);
+    const mac = (s: string) =>
+      createHmac("sha256", key).update(s).digest("hex");
+    const addr = (address: string) => ({ name: "", address });
+    const payload = Buffer.from(
+      JSON.stringify({
+        to: to.map(addr),
+        cc: cc.map(addr),
+        permits: rcpt.map((r) => mac("rcpt:" + r)),
+      }),
+    ).toString("base64url");
+    const from = "relay@example.test";
+    return {
+      from,
+      to: rcpt,
+      cc: undefined,
+      bcc: undefined,
+      headers: {
+        "X-UseSend-Envelope-V1":
+          payload + "." + mac(JSON.stringify([from, payload])),
+      },
+    };
+  }
+
+  it("keeps an envelope-only recipient out of the raw MIME while preserving split delivery", async () => {
+    const shown = "original@example.test",
+      copy = "carbon@example.test",
+      blind = "private@example.test";
+    const { raw, input } = await buildRawMessage(
+      envelope([shown], [copy], [blind, copy]),
+    );
+    expect(input.Destination).toEqual({
+      CcAddresses: [copy],
+      BccAddresses: [blind],
+    });
+    expect(raw).toContain("To: " + shown);
+    expect(raw).toContain("Cc: " + copy);
+    expect(raw).not.toContain(blind);
+    expect(raw).not.toMatch(/^(Bcc|X-UseSend-Envelope-V1):/im);
+  });
+
+  it("supports blind-only messages without disclosing a suppressed recipient", async () => {
+    const a = "taken@example.test",
+      b = "hidden@example.test";
+    const { input, raw } = await buildRawMessage({
+      ...envelope([], [], [a, b]),
+      to: [b],
+    });
+    expect(input.Destination).toEqual({ BccAddresses: [b] });
+    expect(raw).not.toContain(a);
+    expect(raw).not.toContain(b);
+    expect(raw).not.toMatch(/^Bcc:/im);
+  });
+
+  it("stops before delivery when metadata is missing, inconsistent or modified", async () => {
+    const data = envelope([], [], ["visible@example.test"]);
+    for (const fields of [
+      { headers: undefined },
+      { from: "other@example.test" },
+      { to: ["other@example.test"] },
+      { cc: ["other@example.test"] },
+    ]) {
+      await expect(buildRawMessage({ ...data, ...fields })).rejects.toThrow(
+        "Invalid SMTP envelope",
+      );
+    }
+    expect(sendSpy).not.toHaveBeenCalled();
   });
 
   it("builds a raw MIME message with the expected headers", async () => {

@@ -1,3 +1,4 @@
+import { refusedBeforeSend } from "../aws/delivery-retry";
 import { Queue, UnrecoverableError, Worker } from "bullmq";
 import { env } from "~/env";
 import { EmailAttachment } from "~/types";
@@ -26,11 +27,8 @@ type QueueEmailJob = TeamJob<{
   content?: { text?: string; html?: string };
 }>;
 
-// A queued email is retried only when SES explicitly refused it for sending
-// too fast: then SES definitely didn't accept it, so a retry can't send it
-// twice. Anything else (a server error, a dropped connection, a timeout) may
-// have been accepted already, and SES has no idempotency key, so it's still
-// recorded as FAILED rather than risk a duplicate to the customer's recipient.
+// The send client makes one attempt. Retry only a throttle or an explicit
+// connect refusal before transmission. Dropped responses are ambiguous.
 const EMAIL_MAX_ATTEMPTS = 3;
 const EMAIL_BASE_BACKOFF_MS = 5_000;
 
@@ -41,7 +39,6 @@ const EMAIL_JOB_OPTIONS = {
   backoff: { type: "exponential", delay: EMAIL_BASE_BACKOFF_MS, jitter: 0.5 },
 };
 
-/** Marks the one failure the queue may retry: SES throttled the send. */
 export class ThrottledSendError extends Error {
   constructor(readonly original: unknown) {
     super(
@@ -51,8 +48,9 @@ export class ThrottledSendError extends Error {
   }
 }
 
+export class ConnectionRefusedBeforeSend extends Error {}
 /**
- * Only a throttled send goes back to the queue for a retry. Anything else
+ * Only a known pre-acceptance failure goes back to the queue. Anything else
  * that escapes (e.g. SES accepted the email but saving that failed) must never
  * be retried: the retry would send the email again.
  */
@@ -60,7 +58,12 @@ async function executeEmailOnce(job: QueueEmailJob) {
   try {
     await executeEmail(job);
   } catch (error) {
-    if (error instanceof ThrottledSendError) throw error;
+    if (
+      error instanceof ThrottledSendError ||
+      error instanceof ConnectionRefusedBeforeSend ||
+      error instanceof UnrecoverableError
+    )
+      throw error;
     throw new UnrecoverableError(
       `[EmailQueueService]: not retried: ${(error as Error)?.message ?? String(error)}`,
     );
@@ -399,6 +402,10 @@ async function executeEmail(job: QueueEmailJob) {
     return;
   }
 
+  // A worker may see the same job after a restart. A recorded provider ID
+  // is already a receipt. Never transmit that message a second time.
+  if (email.sesEmailId) return;
+
   const attachments: Array<EmailAttachment> = email.attachments
     ? JSON.parse(email.attachments)
     : [];
@@ -469,6 +476,8 @@ async function executeEmail(job: QueueEmailJob) {
     }
   }
 
+  let sending = false;
+  let accepted = false;
   try {
     // Check limits right before sending (cloud-only)
     const limitCheck = await LimitService.checkEmailLimit(
@@ -507,6 +516,7 @@ async function executeEmail(job: QueueEmailJob) {
 
     const customHeaders = email.headers ? JSON.parse(email.headers) : undefined;
 
+    sending = true;
     const messageId = await sendRawEmail({
       to: email.to,
       from: email.from,
@@ -527,6 +537,9 @@ async function executeEmail(job: QueueEmailJob) {
       headers: customHeaders,
     });
 
+    sending = false;
+    accepted = true;
+    if (!messageId) throw new Error("Missing provider receipt");
     logger.info(
       { emailId: email.id, sesEmailId: messageId },
       `[EmailQueueService]: Email sent`,
@@ -544,6 +557,13 @@ async function executeEmail(job: QueueEmailJob) {
       },
     });
   } catch (error: any) {
+    if (accepted) {
+      logger.error(
+        { emailId: email.id },
+        "Provider response received but not persisted. Reconcile before any resend.",
+      );
+      throw new UnrecoverableError("Unconfirmed provider receipt");
+    }
     const attempt = job.attemptsMade + 1;
     const attempts = job.opts.attempts ?? 1;
 
@@ -551,7 +571,16 @@ async function executeEmail(job: QueueEmailJob) {
     // attempts left, so the queue retries the email after its backoff. The
     // email is recorded as FAILED only when the error is terminal or this was
     // the last attempt.
-    if (isThrottledSendError(error) && attempt < attempts) {
+    if (sending && attempt < attempts && refusedBeforeSend(error)) {
+      logger.warn(
+        { emailId: email.id, attempt, attempts },
+        "Provider connection refused before send, queue will retry",
+      );
+      throw new ConnectionRefusedBeforeSend(
+        "Provider connection refused before send",
+      );
+    }
+    if (sending && isThrottledSendError(error) && attempt < attempts) {
       logger.warn(
         { emailId: email.id, attempt, attempts, err: error },
         `[EmailQueueService]: SES throttled the send, the queue will retry the email`,

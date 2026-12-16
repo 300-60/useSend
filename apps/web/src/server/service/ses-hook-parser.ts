@@ -17,6 +17,7 @@ import {
   SesEventDataKey,
 } from "~/types/aws-types";
 import { db } from "../db";
+import { receiptDeduplication } from "../aws/receipt";
 import {
   unsubscribeContact,
   updateCampaignAnalytics,
@@ -727,10 +728,9 @@ export class SesHookParser {
   }
 
   static async queue(data: { event: SesEvent; messageId: string }) {
-    return await this.sesHookQueue.add(
-      data.messageId,
-      data.event,
-      DEFAULT_QUEUE_OPTIONS,
-    );
+    return await this.sesHookQueue.add(data.messageId, data.event, {
+      ...DEFAULT_QUEUE_OPTIONS,
+      deduplication: receiptDeduplication(data.messageId),
+    });
   }
 }

@@ -1,3 +1,4 @@
+import { acceptReceipt } from "~/server/aws/receipt";
 import { env } from "~/env";
 import { db } from "~/server/db";
 import { logger } from "~/server/logger/log";
@@ -24,6 +25,8 @@ export async function POST(req: Request) {
     return Response.json({ data: "Invalid payload" }, { status: 400 });
   }
 
+  if (!data || typeof data !== "object")
+    return Response.json({ data: "Invalid payload" }, { status: 400 });
   const isEventValid = await checkEventValidity(data);
 
   if (!isEventValid) {
@@ -34,23 +37,7 @@ export async function POST(req: Request) {
     return handleSubscription(data);
   }
 
-  let message = null;
-
-  try {
-    message = JSON.parse(data.Message || "{}");
-    const status = await SesHookParser.queue({
-      event: message,
-      messageId: data.MessageId,
-    });
-    if (!status) {
-      return Response.json({ data: "Error in parsing hook" });
-    }
-
-    return Response.json({ data: "Success" });
-  } catch (e) {
-    console.error(e);
-    return Response.json({ data: "Error is parsing hook" });
-  }
+  return acceptReceipt(data, (job) => SesHookParser.queue(job));
 }
 
 /**

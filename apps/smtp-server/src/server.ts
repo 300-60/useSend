@@ -4,6 +4,8 @@ import dotenv from "dotenv";
 import { simpleParser } from "mailparser";
 import { readFileSync } from "fs";
 import { extractForwardedHeaders } from "./email-headers";
+import { prepareEnvelope, retryHeaders } from "./envelope";
+import { readPolicy } from "./relay-policy";
 import { resolveRecipients } from "./recipients";
 import { TlsReloader, parseReloadInterval } from "./tls-reloader";
 
@@ -19,46 +21,58 @@ const SSL_KEY_PATH =
 const SSL_CERT_PATH =
   process.env.USESEND_API_CERT_PATH ?? process.env.UNSEND_API_CERT_PATH;
 
-async function sendEmailToUseSend(emailData: any, apiKey: string) {
-  try {
-    const apiEndpoint = "/api/v1/emails";
-    const url = new URL(apiEndpoint, BASE_URL); // Combine base URL with endpoint
-    console.log("Sending email to useSend API at:", url.href); // Debug statement
+const policyFile = process.env.USESEND_SMTP_POLICY;
+const envelopeKey = process.env.USESEND_SMTP_ENVELOPE_KEY;
+const policy = policyFile ? readPolicy(policyFile) : undefined;
+if (
+  (policyFile !== undefined || envelopeKey !== undefined) &&
+  (!policy ||
+    !envelopeKey ||
+    envelopeKey.length < 32 ||
+    !process.env.USESEND_BASE_URL)
+) {
+  throw new Error("Incomplete private SMTP relay configuration");
+}
+const endpoint = new URL(
+  policy ? "/api/v1/smtp-envelope" : "/api/v1/emails",
+  BASE_URL,
+);
+if (
+  policy &&
+  endpoint.protocol !== "https:" &&
+  !(
+    endpoint.protocol === "http:" &&
+    ["127.0.0.1", "[::1]"].includes(endpoint.hostname)
+  )
+)
+  throw new Error("Private relay requires HTTPS or loopback");
 
-    const emailDataText = JSON.stringify(emailData);
-
-    const response = await fetch(url.href, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: emailDataText,
+async function sendEmailToUseSend(
+  emailData: unknown,
+  apiKey: string,
+  messageId?: string,
+): Promise<string> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(25000),
+    headers: {
+      Authorization: "Bearer " + apiKey,
+      "Content-Type": "application/json",
+      ...(policy ? retryHeaders(messageId, emailData) : {}),
+    },
+    body: JSON.stringify(emailData),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error("Mail API refused submission"), {
+      responseCode: [400, 413, 422].includes(response.status) ? 550 : 451,
     });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      console.error(
-        "useSend API error response: error:",
-        JSON.stringify(errorData, null, 4),
-        `\nemail data: ${emailDataText}`,
-      );
-      throw new Error(
-        `Failed to send email: ${errorData || "Unknown error from server"}`,
-      );
-    }
-
-    const responseData = await response.json();
-    console.log("useSend API response:", responseData);
-  } catch (error) {
-    if (error instanceof Error) {
-      console.error("Error message:", error.message);
-      throw new Error(`Failed to send email: ${error.message}`);
-    } else {
-      console.error("Unexpected error:", error);
-      throw new Error("Failed to send email: Unexpected error occurred");
-    }
   }
+  const result = (await response.json()) as { emailId?: unknown };
+  if (typeof result?.emailId !== "string" || !result.emailId)
+    throw new Error("Missing mail receipt");
+  return result.emailId;
 }
 
 function loadCertificates(): { key?: Buffer; cert?: Buffer } {
@@ -82,7 +96,7 @@ const serverOptions: SMTPServerOptions = {
     console.log("Receiving email data..."); // Debug statement
     simpleParser(stream, (err, parsed) => {
       if (err) {
-        console.error("Failed to parse email data:", err.message);
+        console.error("Failed to parse email data");
         return callback(err);
       }
 
@@ -91,24 +105,40 @@ const serverOptions: SMTPServerOptions = {
         return callback(new Error("No API key found in session"));
       }
 
-      const forwardedHeaders = extractForwardedHeaders(parsed.headerLines);
-      const { to, cc, bcc } = resolveRecipients(
-        parsed,
-        session.envelope.rcptTo.map((recipient) => recipient.address),
-      );
-
+      const forwarded = extractForwardedHeaders(parsed.headerLines);
+      const recipients = session.envelope.rcptTo.map((r) => r.address);
+      const sender = Array.isArray(parsed.from)
+        ? parsed.from.map((addr) => addr.text).join(", ")
+        : parsed.from?.text;
+      let route:
+        ReturnType<ReturnType<typeof readPolicy>["select"]> | undefined;
+      let delivery;
+      try {
+        route = policy?.select(session, parsed);
+        delivery =
+          route && envelopeKey
+            ? prepareEnvelope(
+                parsed,
+                recipients,
+                route.alias ?? sender!,
+                envelopeKey,
+                forwarded,
+              )
+            : { ...resolveRecipients(parsed, recipients), headers: forwarded };
+      } catch {
+        return callback(
+          Object.assign(new Error("Invalid sender or envelope"), {
+            responseCode: 550,
+          }),
+        );
+      }
       const emailObject = {
-        to,
-        from: Array.isArray(parsed.from)
-          ? parsed.from.map((addr) => addr.text).join(", ")
-          : parsed.from?.text,
+        ...delivery,
+        from: route?.alias ?? sender,
         subject: parsed.subject,
         text: parsed.text,
         html: parsed.html,
         replyTo: parsed.replyTo?.text,
-        cc,
-        bcc,
-        headers: forwardedHeaders,
         attachments:
           parsed.attachments.length > 0
             ? parsed.attachments.map((attachment, index) => ({
@@ -118,17 +148,39 @@ const serverOptions: SMTPServerOptions = {
             : undefined,
       };
 
-      sendEmailToUseSend(emailObject, session.user)
-        .then(() => callback())
-        .then(() => console.log("Email sent successfully to: ", emailObject.to))
-        .catch((error) => {
-          console.error("Failed to send email:", error.message);
-          callback(error);
-        });
+      sendEmailToUseSend(
+        emailObject,
+        route?.apiKey ?? session.user,
+        parsed.messageId,
+      )
+        .then((id) => {
+          if (policy && route && Array.isArray(delivery.to))
+            policy.record(route.owner, id, delivery.to);
+        })
+        .then(
+          () => callback(),
+          (error) => {
+            const responseCode = error?.responseCode === 550 ? 550 : 451;
+            callback(
+              Object.assign(new Error("Delivery submission failed"), {
+                responseCode,
+              }),
+            );
+          },
+        );
     });
   },
   onAuth(auth, session: any, callback: (error?: Error, user?: any) => void) {
-    if (auth.username === AUTH_USERNAME && auth.password) {
+    if (
+      auth.username === AUTH_USERNAME &&
+      auth.password &&
+      (!policy ||
+        policy.authenticate(
+          session.remoteAddress,
+          session.secure,
+          auth.password,
+        ))
+    ) {
       console.log("Authenticated successfully"); // Debug statement
       callback(undefined, { user: auth.password });
     } else {
@@ -177,12 +229,7 @@ function startServers() {
     servers.push(server);
   });
 
-  if (
-    SSL_KEY_PATH &&
-    SSL_CERT_PATH &&
-    initialCerts.key &&
-    initialCerts.cert
-  ) {
+  if (SSL_KEY_PATH && SSL_CERT_PATH && initialCerts.key && initialCerts.cert) {
     // Poll instead of fs.watch: certbot swaps symlinks on renewal, which
     // inotify does not see. updateSecureContext() rebuilds the context used by
     // both implicit TLS and STARTTLS upgrades, so new connections pick it up.

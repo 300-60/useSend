@@ -21,6 +21,7 @@ import { getAwsCredentialOptions } from "~/server/aws/credentials";
 import { EmailContent } from "~/types";
 import { logger } from "../logger/log";
 import { buildHeaders } from "~/server/utils/email-headers";
+import { renderEnvelope } from "./relay-envelope";
 import { parseFromAddress } from "~/server/utils/from-address";
 
 let accountId: string | undefined = undefined;
@@ -45,11 +46,12 @@ async function getIdentityArn(domain: string, region: string) {
   return `arn:aws:ses:${region}:${accountId}:identity/${domain}`;
 }
 
-function getSesClient(region: string) {
+function getSesClient(region: string, singleAttempt = false) {
   return new SESv2Client({
     region: region,
     endpoint: env.AWS_SES_ENDPOINT,
     ...getAwsCredentialOptions(),
+    ...(singleAttempt ? { maxAttempts: 1 } : {}),
   });
 }
 
@@ -83,7 +85,7 @@ export async function addDomain(
   domain: string,
   region: string,
   sesTenantId?: string,
-  dkimSelector: string = "usesend"
+  dkimSelector: string = "usesend",
 ) {
   const sesClient = getSesClient(region);
 
@@ -112,13 +114,13 @@ export async function addDomain(
       });
 
     const tenantResourceAssociationResponse = await sesClient.send(
-      tenantResourceAssociationCommand
+      tenantResourceAssociationCommand,
     );
 
     if (tenantResourceAssociationResponse.$metadata.httpStatusCode !== 200) {
       logger.error(
         { tenantResourceAssociationResponse },
-        "Failed to associate domain with tenant"
+        "Failed to associate domain with tenant",
       );
       throw new Error("Failed to associate domain with tenant");
     }
@@ -130,7 +132,7 @@ export async function addDomain(
   ) {
     logger.error(
       { response, emailIdentityResponse },
-      "Failed to create domain identity"
+      "Failed to create domain identity",
     );
     throw new Error("Failed to create domain identity");
   }
@@ -141,7 +143,7 @@ export async function addDomain(
 export async function deleteDomain(
   domain: string,
   region: string,
-  sesTenantId?: string
+  sesTenantId?: string,
 ) {
   const sesClient = getSesClient(region);
 
@@ -153,13 +155,13 @@ export async function deleteDomain(
       });
 
     const tenantResourceAssociationResponse = await sesClient.send(
-      tenantResourceAssociationCommand
+      tenantResourceAssociationCommand,
     );
 
     if (tenantResourceAssociationResponse.$metadata.httpStatusCode !== 200) {
       logger.error(
         { tenantResourceAssociationResponse },
-        "Failed to delete tenant resource association"
+        "Failed to delete tenant resource association",
       );
       throw new Error("Failed to delete tenant resource association");
     }
@@ -212,7 +214,9 @@ export async function sendRawEmail({
   inReplyToMessageId?: string;
   emailId?: string;
 }) {
-  const sesClient = getSesClient(region);
+  const delivery = renderEnvelope({ from, to, cc, bcc, headers });
+  // Let the queue decide on retries. An SDK retry after a lost response can duplicate a raw send.
+  const sesClient = getSesClient(region, true);
 
   const parsedFrom = from ? parseFromAddress(from) : undefined;
   if (!parsedFrom) {
@@ -223,7 +227,7 @@ export async function sendRawEmail({
     .createTransport({ streamTransport: true })
     .sendMail({
       from: { name: parsedFrom.name, address: parsedFrom.address },
-      to,
+      to: delivery ? delivery.to : to,
       subject,
       html,
       attachments: attachments?.map((attachment) => ({
@@ -233,11 +237,11 @@ export async function sendRawEmail({
       })),
       text,
       replyTo,
-      cc,
-      bcc,
+      cc: delivery ? delivery.cc : cc,
+      bcc: delivery ? undefined : bcc,
       headers: buildHeaders({
         emailId,
-        headers,
+        headers: delivery ? delivery.headers : headers,
         unsubUrl,
         isBulk,
         inReplyToMessageId,
@@ -251,6 +255,7 @@ export async function sendRawEmail({
   const finalMessageData = Buffer.concat(chunks);
 
   const command = new SendEmailCommand({
+    ...(delivery ? { Destination: delivery.destination } : {}),
     Content: {
       Raw: {
         Data: finalMessageData,
@@ -283,7 +288,7 @@ export async function addWebhookConfiguration(
   configName: string,
   topicArn: string,
   eventTypes: EventType[],
-  region: string
+  region: string,
 ) {
   const sesClient = getSesClient(region);
 
@@ -319,7 +324,7 @@ export async function addWebhookConfiguration(
  */
 export async function deleteFromSesSuppressionList(
   email: string,
-  region: string
+  region: string,
 ): Promise<boolean> {
   const sesClient = getSesClient(region);
   try {
@@ -334,13 +339,13 @@ export async function deleteFromSesSuppressionList(
     if (error.name === "NotFoundException") {
       logger.debug(
         { email, region },
-        "Email not in SES suppression list (already removed or never added)"
+        "Email not in SES suppression list (already removed or never added)",
       );
       return true;
     }
     logger.error(
       { email, region, error: error.message },
-      "Failed to remove email from SES suppression list"
+      "Failed to remove email from SES suppression list",
     );
     return false;
   }

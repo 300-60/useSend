@@ -1,0 +1,48 @@
+# Private SMTP relay
+
+This experimental branch starts at upstream useSend v1.11.0, commit `6d8882699ba8c9ff1f7d5b903f546ab386c9d7a6`. The upstream AGPL-3.0 license and attribution remain in place. The branch contains only application changes, tests and operating notes. Keep deployment files, addresses, API keys and receipts outside Git.
+
+## Scope
+
+Run this mode on a dedicated relay and web worker pool. The envelope key makes the worker require signed display metadata on all raw sends. Mixed queues, dashboard resends, newsletters and system mail need separate validation. Drain existing queues before changing modes. Keep the queue and the receiver on the same version. An older worker could mistake the delivery envelope for visible recipients.
+
+* A trusted upstream MTA authenticates on behalf of mailboxes. It must already enforce the mailbox's permission to use the selected envelope sender. The relay checks the configured peer address, TLS, gateway authentication, a single matching From and an exact sender route. A route selects a domain-scoped sending key. Omitting the optional alias preserves the original From.
+* The SMTP adapter submits to `/api/v1/smtp-envelope`. A valid request uses the normal authenticated email API with its domain checks, suppression rules and rate limits. Recipient addresses in SMTP RCPT determine delivery. Visible To and Cc determine presentation. No private relay header or Bcc list is written into the outgoing MIME. A signature binds the display metadata to the sender and a set of allowed recipients. Removing recipients during suppression remains possible.
+* With a Message-ID, the adapter derives the API idempotency key from that ID, the canonical recipient set and the prepared message. The existing team-scoped Redis result expires after 24 hours. Changed content, a missing Message-ID, cache loss or expiry may allow duplicates. Identical intentional sends with a reused ID may coalesce.
+* An optional receipt directory holds minimal per-message JSON for a separate notification processor. The relay returns success after a valid API receipt and any required local record. Repeated identical receipts are accepted. Conflicting receipts cause a temporary error. Automatic or list messages skip notification records. An operator must separately provide the notification consumer and retention policy. The API and database still handle the full envelope, including private recipients.
+* The raw client makes one SDK attempt. The queue permits up to three attempts with jittered exponential delays for explicit throttling and a confirmed first connection refusal. Uncertain responses are never retried automatically. A missing receipt or a storage error after a provider response requires reconciliation. A recorded provider ID prevents another worker run from sending again. Losing a process between provider acceptance and persisting the ID remains an open failure window.
+* The feedback endpoint first applies its existing topic and signature checks. Invalid notifications return HTTP 400. A failed queue write or missing job ID returns 503. BullMQ deduplicates a topic and notification ID for seven days. Monitor failed jobs independently. A positive HTTP response confirms queue acceptance only.
+
+The callback and retry changes apply to the branch generally. The private SMTP route requires explicit opt-in. There are no database migrations.
+
+## Operator settings
+
+| Setting | Where | Purpose |
+| --- | --- | --- |
+| `USESEND_SMTP_ENVELOPE_KEY` | SMTP, API and workers | Same random secret of at least 32 characters, injected by the deployment |
+| `USESEND_SMTP_POLICY` | SMTP | Path to a protected JSON file outside the repository |
+| `USESEND_BASE_URL` | SMTP | Dedicated HTTPS base URL or HTTP on loopback |
+| `SNS_SIGNATURE_VERIFICATION` | Web | Keep enforcement enabled |
+
+Policy fields are `peer` (one IP), `gatewaySha256` (lowercase SHA-256 of a high-entropy gateway password), `accounts` (array of `sender`, `owner`, `apiKey` and optional `alias`) and optional `receiptDirectory` (existing private directory, absolute path). Each owner is a stable identifier. Domain-scoped keys and the envelope key must stay on the service machines. Rotate after draining the queue. Never put a real policy in a test fixture. The private mode expects simple mailbox addresses and at most 50 distinct envelope recipients. It treats mailbox case as insignificant.
+
+## Offline checks
+
+Use the Node and pnpm versions specified by the repository. From a clean checkout with development dependencies, generate the Prisma client locally and run the focused checks.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm --dir apps/web db:generate
+bash scripts/check-relay.sh
+```
+
+The tests exercise parsing, SMTP responses, routing, receipt consistency, MIME generation, retry classification and callback behaviour. The test transport and provider are mocked. Run the full upstream suite and test both built services together against a local simulator with synthetic mail before a release. Verify that no real destination is enabled. Check the API and worker versions before routing traffic.
+
+## Upgrade and rollback
+
+1. Keep the upstream branch unchanged. Start a review branch from a selected upstream release and port the changes. Review the SMTP adapter, mail API schema, suppression order, raw provider client, receipt queue and job retry behaviour together.
+2. Run the focused checks and full upstream suite. Record the source commit, lockfile and image digests. Verify queue recovery, partial suppression, duplicate notifications and a missing provider response in isolation.
+3. Pause new submissions, drain queues and reconcile unresolved jobs before switching an entire test stack. Never combine workers from different modes. Keep the previous images and configuration as a matched pair.
+4. For rollback, pause submission and reconcile pending jobs before restoring the matched pair. Do not replay a message of uncertain outcome without independent confirmation. Do not carry signed jobs into unmodified workers.
+
+A complete recovery also needs the receipt journal, queue state, deduplication state, routing configuration and protected secrets. Rehearse restoration with synthetic data. These tests do not establish production readiness or exactly-once delivery.

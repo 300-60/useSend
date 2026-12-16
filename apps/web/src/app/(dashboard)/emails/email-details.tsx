@@ -217,6 +217,9 @@ const EmailStatusText = ({
   } else if (status === "DELIVERED") {
     return <div>Mail is successfully delivered to the recipient.</div>;
   } else if (status === "DELIVERY_DELAYED") {
+    if ((data as { delayType?: string } | null)?.delayType === "ProviderReceiptPending") {
+      return <div>Provider receipt pending. The message may already have been accepted. Check delivery before resending.</div>;
+    }
     const _errorData = data as unknown as SesDeliveryDelay;
     const errorMessage = DELIVERY_DELAY_ERRORS[_errorData.delayType];
 

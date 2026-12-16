@@ -1,4 +1,4 @@
-import { refusedBeforeSend } from "../aws/delivery-retry";
+import { definitiveRejection, refusedBeforeSend } from "../aws/delivery-retry";
 import { Queue, UnrecoverableError, Worker } from "bullmq";
 import { env } from "~/env";
 import { EmailAttachment } from "~/types";
@@ -405,6 +405,22 @@ async function executeEmail(job: QueueEmailJob) {
   // A worker may see the same job after a restart. A recorded provider ID
   // is already a receipt. Never transmit that message a second time.
   if (email.sesEmailId) return;
+  const privateRelay = Boolean(process.env.USESEND_SMTP_ENVELOPE_KEY);
+  if (
+    privateRelay &&
+    (email.teamId !== job.data.teamId ||
+      !["QUEUED", "SCHEDULED"].includes(email.latestStatus))
+  )
+    return;
+
+  // The conditional claim survives a process death or a stalled BullMQ job.
+  // Only an explicit pre-acceptance failure may release it for another send.
+  const pending = {
+    id: email.id,
+    teamId: email.teamId,
+    sesEmailId: null,
+    latestStatus: "DELIVERY_DELAYED" as const,
+  };
 
   const attachments: Array<EmailAttachment> = email.attachments
     ? JSON.parse(email.attachments)
@@ -478,6 +494,8 @@ async function executeEmail(job: QueueEmailJob) {
 
   let sending = false;
   let accepted = false;
+  let claiming = false;
+  let savingReceipt = false;
   try {
     // Check limits right before sending (cloud-only)
     const limitCheck = await LimitService.checkEmailLimit(
@@ -516,6 +534,15 @@ async function executeEmail(job: QueueEmailJob) {
 
     const customHeaders = email.headers ? JSON.parse(email.headers) : undefined;
 
+    if (privateRelay) {
+      claiming = true;
+      const claim = await db.email.updateMany({
+        where: { ...pending, latestStatus: email.latestStatus },
+        data: { latestStatus: "DELIVERY_DELAYED" },
+      });
+      if (!claim.count) return;
+      claiming = false;
+    }
     sending = true;
     const messageId = await sendRawEmail({
       to: email.to,
@@ -539,7 +566,8 @@ async function executeEmail(job: QueueEmailJob) {
 
     sending = false;
     accepted = true;
-    if (!messageId) throw new Error("Missing provider receipt");
+    if (typeof messageId !== "string" || !messageId.trim())
+      throw new Error("Missing provider receipt");
     logger.info(
       { emailId: email.id, sesEmailId: messageId },
       `[EmailQueueService]: Email sent`,
@@ -547,16 +575,84 @@ async function executeEmail(job: QueueEmailJob) {
 
     // Delete attachments and headers after sending the email. A body that
     // came with the job isn't stored on the email, so it isn't written back.
-    await db.email.update({
-      where: { id: email.id },
-      data: {
-        sesEmailId: messageId,
-        ...(content ? {} : { text }),
-        attachments: null,
-        headers: null,
-      },
-    });
+    const data = {
+      sesEmailId: messageId,
+      ...(content ? {} : { text }),
+      attachments: null,
+      headers: null,
+    };
+    if (privateRelay) {
+      // A callback may have supplied the receipt and a stronger status first.
+      savingReceipt = true;
+      const result = await db.email.updateMany({
+        where: pending,
+        data: { ...data, latestStatus: "QUEUED" },
+      });
+      if (!result.count) {
+        const current = await db.email.findUnique({ where: { id: email.id } });
+        if (current?.sesEmailId !== messageId)
+          throw new Error("Conflicting provider receipt");
+      }
+    } else {
+      await db.email.update({ where: { id: email.id }, data });
+    }
   } catch (error: any) {
+    if (claiming || savingReceipt) {
+      // The claim itself prevents re-dispatch even if Redis loses the job.
+      logger.error(
+        { emailId: email.id },
+        "Check private relay receipt storage",
+      );
+      throw new UnrecoverableError("Private relay storage unavailable");
+    }
+    if (privateRelay && (accepted || sending)) {
+      const throttle =
+        isThrottledSendError(error) && (error?.$metadata?.attempts ?? 1) === 1;
+      const refusal = refusedBeforeSend(error);
+      const attempts = job.opts.attempts ?? 1;
+      if (
+        !accepted &&
+        (refusal || throttle) &&
+        job.attemptsMade + 1 < attempts
+      ) {
+        const reset = await db.email.updateMany({
+          where: pending,
+          data: { latestStatus: "QUEUED" },
+        });
+        if (!reset.count) return;
+        // Fall through to the normal retry/backoff and logging below.
+      } else {
+        const rejected =
+          !accepted && (refusal || throttle || definitiveRejection(error));
+        const status = rejected ? "FAILED" : "DELIVERY_DELAYED";
+        const data = rejected
+          ? { error: "Provider refused submission" }
+          : {
+              delayType: "ProviderReceiptPending",
+              delayedRecipients: [],
+              reason: accepted ? "missing-id" : "response-unknown",
+            };
+        await db.$transaction(async (tx) => {
+          // A concurrent callback takes precedence. Do not manufacture a
+          // second outcome or reverse another worker's terminal decision.
+          const held = await tx.email.updateMany({
+            where: pending,
+            data: { latestStatus: status },
+          });
+          if (held.count) {
+            await tx.emailEvent.create({
+              data: { emailId: email.id, teamId: email.teamId, status, data },
+            });
+          }
+        });
+        if (!rejected)
+          logger.warn(
+            { emailId: email.id },
+            "Awaiting provider evidence, automatic resend disabled",
+          );
+        return;
+      }
+    }
     if (accepted) {
       logger.error(
         { emailId: email.id },

@@ -1,5 +1,5 @@
 import { EmailStatus } from "@prisma/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SesEvent } from "~/types/aws-types";
 
 const {
@@ -19,6 +19,7 @@ const {
     email: {
       findUnique: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     emailEvent: {
       findFirst: vi.fn(),
@@ -335,5 +336,119 @@ describe("parseSesHook sending rules", () => {
     await parseSesHook(buildEvent("Open"));
 
     expect(mockCheckSendingHealth).not.toHaveBeenCalled();
+  });
+});
+
+describe("private SMTP feedback", () => {
+  const late = () => {
+    const ev = buildEvent("Open");
+    ev.eventType = "Delivery";
+    ev.mail.headers = [{ name: "X-Usesend-Email-ID", value: email.id }];
+    ev.delivery = {
+      recipients: email.to,
+      timestamp: ev.mail.timestamp,
+      processingTimeMillis: 1,
+      reportingMTA: "mx.example",
+      smtpResponse: "250 OK",
+    };
+    return ev;
+  };
+  const pending = {
+    ...email,
+    latestStatus: EmailStatus.DELIVERY_DELAYED,
+    sesEmailId: null,
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubEnv("USESEND_SMTP_ENVELOPE_KEY", "x".repeat(32));
+    mockDb.email.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(pending);
+    mockDb.email.updateMany.mockResolvedValue({ count: 1 });
+    mockDb.dailyEmailUsage.upsert.mockResolvedValue({});
+    mockDb.cumulatedMetrics.upsert.mockResolvedValue({});
+    mockDb.emailEvent.create.mockResolvedValue({});
+    mockWebhookEmit.mockResolvedValue(undefined);
+  });
+  afterEach(() => vi.unstubAllEnvs());
+  it.each([
+    "sender",
+    "envelope",
+    "recipient",
+    "duplicate header",
+    "conflicting ID",
+  ])("refuses unrelated %s before binding feedback", async (what) => {
+    const ev = late();
+    if (what === "sender") ev.mail.source = "other@example.com";
+    if (what === "envelope") ev.mail.destination = ["other@example.com"];
+    if (what === "recipient") ev.delivery!.recipients = ["other@example.com"];
+    if (what === "duplicate header")
+      ev.mail.headers.push({ ...ev.mail.headers[0]! });
+    if (what === "conflicting ID")
+      mockDb.email.findUnique.mockResolvedValue({
+        ...email,
+        sesEmailId: "other",
+      });
+    expect(await parseSesHook(ev)).toBe(false);
+    expect(mockDb.email.update).not.toHaveBeenCalled();
+    expect(mockDb.email.updateMany).not.toHaveBeenCalled();
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+  });
+  it("repairs a legacy failure with an existing full delivery without counting it twice", async () => {
+    const proof = late();
+    mockDb.email.findUnique
+      .mockReset()
+      .mockResolvedValue({ ...email, latestStatus: EmailStatus.FAILED });
+    mockDb.emailEvent.findFirst.mockResolvedValueOnce({ data: proof.delivery });
+    expect(await parseSesHook(proof)).toBe(true);
+    expect(mockDb.email.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: email.id,
+        teamId: email.teamId,
+        sesEmailId: email.sesEmailId,
+        latestStatus: "FAILED",
+      },
+      data: { latestStatus: "DELIVERED" },
+    });
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+    expect(mockDb.dailyEmailUsage.upsert).not.toHaveBeenCalled();
+  });
+  it("never upgrades a legacy failure from partial evidence", async () => {
+    const proof = late();
+    proof.mail.destination = [...email.to, "second@example.com"];
+    mockDb.email.findUnique
+      .mockReset()
+      .mockResolvedValue({
+        ...email,
+        to: proof.mail.destination,
+        latestStatus: EmailStatus.FAILED,
+      });
+    await parseSesHook(proof);
+    expect(mockDb.email.updateMany).not.toHaveBeenCalled();
+    expect(mockDb.$executeRaw.mock.calls[0]?.[1]).toBe(false);
+  });
+  it("conditionally associates a late receipt, then processes the delivery", async () => {
+    await parseSesHook(late());
+    expect(mockDb.email.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: email.id,
+          teamId: email.teamId,
+          sesEmailId: null,
+        }),
+        data: expect.objectContaining({ sesEmailId: "ses_1" }),
+      }),
+    );
+    expect(mockDb.emailEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ status: "DELIVERED" }),
+    });
+  });
+  it("ignores a conflicting receipt that wins the database race", async () => {
+    mockDb.email.updateMany.mockResolvedValueOnce({ count: 0 });
+    mockDb.email.findUnique
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce({ ...email, sesEmailId: "other" });
+    expect(await parseSesHook(late())).toBe(false);
+    expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
   });
 });

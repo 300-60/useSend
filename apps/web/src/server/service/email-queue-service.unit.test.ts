@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Processor } from "bullmq";
 
 const {
@@ -13,7 +13,8 @@ const {
 } = vi.hoisted(() => ({
   mockDb: {
     sesSetting: { findMany: vi.fn() },
-    email: { findUnique: vi.fn(), update: vi.fn() },
+    email: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    $transaction: vi.fn(),
     emailEvent: { create: vi.fn() },
     domain: { findUnique: vi.fn() },
     contact: { findUnique: vi.fn() },
@@ -190,6 +191,142 @@ describe("EmailQueueService send retries", () => {
       opts: { attempts: job.attempts },
     } as unknown as Parameters<Processor>[0]);
   }
+
+  describe("private SMTP receipt handling", () => {
+    beforeEach(() => {
+      vi.stubEnv("USESEND_SMTP_ENVELOPE_KEY", "x".repeat(32));
+      mockDb.email.findUnique.mockResolvedValue({
+        ...email,
+        latestStatus: "QUEUED",
+      });
+      mockDb.email.updateMany.mockResolvedValue({ count: 1 });
+      mockDb.$transaction.mockImplementation(async (fn) => fn(mockDb));
+    });
+    afterEach(() => vi.unstubAllEnvs());
+
+    const run = () => process({ attemptsMade: 0, attempts: 3 });
+    it.each([
+      "disconnect",
+      "no ID",
+      "blank ID",
+      "server error",
+      "timeout",
+      "ambiguous refusal",
+    ])(
+      "holds %s for evidence without throwing or publishing FAILED",
+      async (kind) => {
+        if (kind === "no ID") mockSendRawEmail.mockResolvedValueOnce(undefined);
+        if (kind === "blank ID") mockSendRawEmail.mockResolvedValueOnce(" ");
+        if (kind === "disconnect")
+          mockSendRawEmail.mockRejectedValueOnce(
+            Object.assign(new Error("hang up"), { code: "ECONNRESET" }),
+          );
+        if (kind === "server error")
+          mockSendRawEmail.mockRejectedValueOnce(transientError);
+        if (kind === "timeout")
+          mockSendRawEmail.mockRejectedValueOnce(new Error("timeout"));
+        if (kind === "ambiguous refusal")
+          mockSendRawEmail.mockRejectedValueOnce({
+            code: "ECONNREFUSED",
+            syscall: "connect",
+            $metadata: { attempts: 2 },
+          });
+        await run();
+        expect(mockSendRawEmail).toHaveBeenCalledTimes(1);
+        expect(mockDb.emailEvent.create).toHaveBeenCalledTimes(1);
+        expect(mockDb.emailEvent.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            teamId: email.teamId,
+            emailId: email.id,
+            status: "DELIVERY_DELAYED",
+            data: expect.objectContaining({
+              delayType: "ProviderReceiptPending",
+              delayedRecipients: [],
+            }),
+          }),
+        });
+        expect(mockDb.email.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it("does not send after a worker restart with an unresolved claim", async () => {
+      mockDb.email.findUnique.mockResolvedValueOnce({
+        ...email,
+        latestStatus: "DELIVERY_DELAYED",
+        sesEmailId: null,
+      });
+      await run();
+      expect(mockSendRawEmail).not.toHaveBeenCalled();
+    });
+    it("requires the atomic claim to win before sending", async () => {
+      mockDb.email.updateMany.mockResolvedValueOnce({ count: 0 });
+      await run();
+      expect(mockSendRawEmail).not.toHaveBeenCalled();
+    });
+    it("does not overwrite feedback that beats the worker", async () => {
+      mockDb.email.updateMany
+        .mockResolvedValueOnce({ count: 1 })
+        .mockResolvedValueOnce({ count: 0 });
+      mockSendRawEmail.mockRejectedValueOnce(new Error("uncertain"));
+      await run();
+      expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+      expect(mockDb.email.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: email.id,
+            teamId: email.teamId,
+            latestStatus: "DELIVERY_DELAYED",
+            sesEmailId: null,
+          }),
+        }),
+      );
+    });
+    it("cannot send when a claimed receipt cannot be persisted", async () => {
+      mockDb.email.updateMany
+        .mockResolvedValueOnce({ count: 1 })
+        .mockRejectedValue(new Error("db unavailable"));
+      mockSendRawEmail.mockResolvedValueOnce("accepted");
+      await expect(run()).rejects.toBeInstanceOf(UnrecoverableError);
+      expect(mockSendRawEmail).toHaveBeenCalledTimes(1);
+      expect(mockDb.emailEvent.create).not.toHaveBeenCalled();
+    });
+    it("only releases the claim for a definite retry", async () => {
+      mockSendRawEmail.mockRejectedValueOnce(throttleError);
+      await expect(run()).rejects.toBeInstanceOf(ThrottledSendError);
+      expect(mockDb.email.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          data: { latestStatus: "QUEUED" },
+          where: expect.objectContaining({
+            sesEmailId: null,
+            teamId: email.teamId,
+          }),
+        }),
+      );
+    });
+    it("still reports a definitive provider rejection", async () => {
+      mockSendRawEmail.mockRejectedValueOnce(terminalError);
+      await run();
+      expect(mockDb.emailEvent.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ status: "FAILED" }),
+      });
+    });
+    it("stores a receipt without weakening a callback that already won", async () => {
+      mockSendRawEmail.mockResolvedValueOnce("accepted");
+      await run();
+      expect(mockDb.email.updateMany).toHaveBeenLastCalledWith({
+        where: expect.objectContaining({
+          teamId: email.teamId,
+          sesEmailId: null,
+          latestStatus: "DELIVERY_DELAYED",
+        }),
+        data: expect.objectContaining({
+          sesEmailId: "accepted",
+          headers: null,
+          attachments: null,
+        }),
+      });
+    });
+  });
 
   it("throws a throttled send back to the queue while attempts remain", async () => {
     mockSendRawEmail.mockRejectedValueOnce(throttleError);

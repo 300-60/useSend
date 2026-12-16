@@ -12,3 +12,19 @@ export function refusedBeforeSend(value: unknown): boolean {
     err.$metadata.httpStatusCode === undefined
   );
 }
+
+// Timeouts, server errors and repeated transport attempts cannot prove rejection.
+export function definitiveRejection(value: unknown): boolean {
+  const meta = (
+    value as { $metadata?: { attempts?: number; httpStatusCode?: number } }
+  )?.$metadata;
+  const code = meta?.httpStatusCode;
+  return (
+    (meta?.attempts ?? 1) === 1 &&
+    typeof code === "number" &&
+    code >= 400 &&
+    code < 500 &&
+    code !== 408 &&
+    code !== 499
+  );
+}

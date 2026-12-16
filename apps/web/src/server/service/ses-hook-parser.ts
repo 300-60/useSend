@@ -35,6 +35,7 @@ import { SuppressionService } from "./suppression-service";
 import { WebhookService } from "./webhook-service";
 import { checkSendingHealth } from "./sending-rules-service";
 import { isSpamTrapBounce } from "./sending-rules";
+import { matchesRelayEvidence, fullRelayDelivery } from "../aws/relay-evidence";
 import { claimOutcome, releaseOutcome } from "./ses-outcome-claims";
 
 export async function parseSesHook(data: SesEvent) {
@@ -61,32 +62,49 @@ export async function parseSesHook(data: SesEvent) {
     },
   });
 
-  // Handle race condition: If email not found by sesEmailId, try to find by custom header
+  const privateRelay = Boolean(process.env.USESEND_SMTP_ENVELOPE_KEY);
   if (!email) {
-    const emailIdHeader = data.mail.headers.find(
-      (h) => h.name === "X-Usesend-Email-ID" || h.name === "X-Unsend-Email-ID",
+    const headers = (data.mail.headers ?? []).filter((h) =>
+      /^x-(usesend|unsend)-email-id$/i.test(h.name),
     );
-
-    if (emailIdHeader?.value) {
-      email = await db.email.findUnique({
-        where: {
-          id: emailIdHeader.value,
-        },
-      });
-
-      // If found, update the sesEmailId to fix the missing reference
+    if (headers.length === 1 && headers[0]?.value) {
+      const id = headers[0].value;
+      email = await db.email.findUnique({ where: { id } });
       if (email) {
-        await db.email.update({
-          where: { id: email.id },
-          data: { sesEmailId },
+        if (email.sesEmailId && email.sesEmailId !== sesEmailId) return false;
+        if (privateRelay && !matchesRelayEvidence(email, data)) return false;
+        // Attach a provider ID only once. Concurrent callbacks must converge
+        // on that same ID. A later event must never replace another receipt.
+        const linked = await db.email.updateMany({
+          where: {
+            id,
+            teamId: email.teamId,
+            sesEmailId: null,
+            ...(privateRelay
+              ? {
+                  latestStatus: {
+                    in: [
+                      EmailStatus.QUEUED,
+                      EmailStatus.DELIVERY_DELAYED,
+                      EmailStatus.FAILED,
+                    ],
+                  },
+                }
+              : {}),
+          },
+          data: {
+            sesEmailId,
+            ...(privateRelay ? { attachments: null, headers: null } : {}),
+          },
         });
-        logger.info(
-          { emailId: email.id, sesEmailId },
-          "Updated email with sesEmailId from webhook (race condition resolved)",
-        );
+        if (!linked.count) {
+          email = await db.email.findUnique({ where: { id } });
+          if (email?.sesEmailId !== sesEmailId) return false;
+        }
       }
     }
   }
+  if (email && privateRelay && !matchesRelayEvidence(email, data)) return false;
 
   logger.setBindings({
     sesEmailId,
@@ -100,6 +118,7 @@ export async function parseSesHook(data: SesEvent) {
   }
 
   if (
+    email.sesEmailId &&
     email.latestStatus === mailStatus &&
     mailStatus === EmailStatus.DELIVERY_DELAYED
   ) {
@@ -118,15 +137,52 @@ export async function parseSesHook(data: SesEvent) {
         })
       : null;
 
-  // Update the latest status and to avoid race conditions
+  // A confirmed delivery for the entire envelope can supersede a legacy
+  // local failure. Never promote a partial delivery or lower a later status.
+  const repairFailure = privateRelay && fullRelayDelivery(email, data);
+  if (repairFailure && email.latestStatus === EmailStatus.FAILED) {
+    // An operator can replay an authenticated delivery after upgrading from
+    // a version that recorded the event but left the row marked FAILED.
+    // Correct only the stale projection. Do not count the same outcome twice.
+    const prior = await db.emailEvent.findFirst({
+      where: {
+        emailId: email.id,
+        teamId: email.teamId,
+        status: EmailStatus.DELIVERED,
+      },
+      select: { data: true },
+    });
+    if (
+      prior &&
+      fullRelayDelivery(email, {
+        ...data,
+        delivery: prior.data as unknown as SesEvent["delivery"],
+      })
+    ) {
+      await db.email.updateMany({
+        where: {
+          id: email.id,
+          teamId: email.teamId,
+          sesEmailId,
+          latestStatus: EmailStatus.FAILED,
+        },
+        data: { latestStatus: EmailStatus.DELIVERED },
+      });
+      return true;
+    }
+  }
+  const lateSend =
+    privateRelay && !email.sesEmailId && mailStatus === EmailStatus.SENT;
   await db.$executeRaw`
       UPDATE "Email"
       SET "latestStatus" = CASE
+        WHEN ${repairFailure} AND "latestStatus" = 'FAILED'::"EmailStatus" THEN 'DELIVERED'::"EmailStatus"
+        WHEN ${lateSend} AND "latestStatus" = 'DELIVERY_DELAYED'::"EmailStatus" THEN 'SENT'::"EmailStatus"
         WHEN ${mailStatus}::text::\"EmailStatus\" > "latestStatus" OR "latestStatus" IS NULL OR "latestStatus" = 'SCHEDULED'::\"EmailStatus\"
         THEN ${mailStatus}::text::\"EmailStatus\"
         ELSE "latestStatus"
       END
-      WHERE id = ${email.id}
+      WHERE id = ${email.id} AND "teamId" = ${email.teamId} AND "sesEmailId" = ${sesEmailId}
     `;
 
   logger.info("Latest status updated");

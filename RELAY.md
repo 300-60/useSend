@@ -25,7 +25,7 @@ The callback and retry changes apply to the branch generally. The private SMTP r
 
 ## Private delivery and recovery
 
-Set the same envelope key on the private API, the sender and every feedback worker. No new database enum or migration is required.
+Set the same envelope key on the private API, the sender and every feedback worker. The worker reservation uses the existing delivery states. The private SMTP receipt table requires the migration listed above.
 
 - A conditional update on the email ID, team, current queue status and absent provider ID reserves a submission. A second worker cannot send the same reserved row. A confirmed connection refusal or throttle releases the reservation only when an attempt remains.
 - A lost response, an empty provider ID or ambiguous server error leaves the message in `DELIVERY_DELAYED` without a provider ID. The event carries `delayType: ProviderReceiptPending` and no recipient list. The queue task can finish. Treat that state as unconfirmed and do not announce rejection or resubmit. A conclusive rejection still produces `FAILED`.

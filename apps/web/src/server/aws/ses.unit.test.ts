@@ -117,6 +117,13 @@ describe("sendRawEmail", () => {
       MessageTooLargeError,
     );
   }, 30000);
+  it("checks a buffered Nodemailer result without copying it", async () => {
+    const message = Buffer.from("éx");
+    expect(await collectMime(message, 3)).toBe(message);
+    await expect(collectMime(message, 2)).rejects.toBeInstanceOf(
+      MessageTooLargeError,
+    );
+  });
   it("passes configuration set and tenant to SES", async () => {
     const { input } = await buildRawMessage();
 

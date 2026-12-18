@@ -10,9 +10,13 @@ export class MessageTooLargeError extends Error {
 }
 
 export async function collectMime(
-  stream: AsyncIterable<Uint8Array>,
+  stream: AsyncIterable<Uint8Array> | Buffer,
   limit = SES_MAX_MIME_BYTES,
 ): Promise<Buffer> {
+  if (Buffer.isBuffer(stream)) {
+    if (stream.byteLength > limit) throw new MessageTooLargeError();
+    return stream;
+  }
   let bytes = 0;
   const chunks: Uint8Array[] = [];
   for await (const chunk of stream) {

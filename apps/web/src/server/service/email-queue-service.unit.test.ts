@@ -138,6 +138,20 @@ describe("EmailQueueService job options", () => {
     resetQueues();
   });
 
+  it("keeps one transactional job active after quota refresh when opted in", () => {
+    vi.stubEnv("USESEND_SERIALIZE_MAIL", "1");
+    try {
+      EmailQueueService.initializeQueue("test", 14, 50);
+      expect(workers.find(w => w.name === "test-transaction")?.opts.concurrency).toBe(1);
+      expect(workers.find(w => w.name === "test-marketing")?.opts.concurrency).toBe(7);
+      EmailQueueService.initializeQueue("test", 24, 50);
+      expect(EmailQueueService.transactionalWorker.get("test")?.concurrency).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+      resetQueues();
+    }
+  });
+
   it("queues every email with retries and backoff", async () => {
     mockDb.sesSetting.findMany.mockResolvedValue([]);
     EmailQueueService.initializeQueue("us-east-1", 14, 100);

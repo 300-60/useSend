@@ -127,6 +127,11 @@ export class EmailQueueService {
     );
     const marketingQuota = quota - transactionalQuota;
 
+    const transactionalConcurrency =
+      process.env.USESEND_SERIALIZE_MAIL === "1"
+        ? 1
+        : Math.max(1, transactionalQuota);
+
     if (this.transactionalQueue.has(region)) {
       logger.info(
         { region, transactionalQuota },
@@ -134,8 +139,7 @@ export class EmailQueueService {
       );
       const transactionalWorker = this.transactionalWorker.get(region);
       if (transactionalWorker) {
-        transactionalWorker.concurrency =
-          transactionalQuota !== 0 ? transactionalQuota : 1;
+        transactionalWorker.concurrency = transactionalConcurrency;
       }
     } else {
       logger.info(
@@ -145,7 +149,7 @@ export class EmailQueueService {
       const { queue: transactionalQueue, worker: transactionalWorker } =
         createQueueAndWorker(
           region,
-          transactionalQuota !== 0 ? transactionalQuota : 1,
+          transactionalConcurrency,
           "transaction",
         );
       this.transactionalQueue.set(region, transactionalQueue);

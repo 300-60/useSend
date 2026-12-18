@@ -9,9 +9,12 @@ import { readPolicy } from "./relay-policy";
 import { resolveRecipients } from "./recipients";
 import { TlsReloader, parseReloadInterval } from "./tls-reloader";
 
+import { DataQueue } from "./data-queue";
 import { limitData, smtpSizeLimit } from "./message-size";
 
 dotenv.config();
+const serial = process.env.USESEND_SERIALIZE_MAIL === "1";
+const dataQueue = serial ? new DataQueue() : undefined;
 const maxBytes = smtpSizeLimit(process.env.USESEND_SMTP_MAX_BYTES);
 
 const AUTH_USERNAME = process.env.SMTP_AUTH_USERNAME ?? "usesend";
@@ -58,7 +61,7 @@ async function sendEmailToUseSend(
   const response = await fetch(endpoint, {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(25000),
+    signal: AbortSignal.timeout(serial ? 45_000 : 25_000),
     headers: {
       Authorization: "Bearer " + apiKey,
       "Content-Type": "application/json",
@@ -85,101 +88,111 @@ function loadCertificates(): { key?: Buffer; cert?: Buffer } {
   };
 }
 
+function acceptData(
+  stream: Readable,
+  session: SMTPServerSession,
+  callback: (error?: Error) => void,
+) {
+  console.log("Receiving email data..."); // Debug statement
+  const input = limitData(stream, maxBytes);
+  simpleParser(input.stream, (err, parsed) => {
+    if (input.exceeded()) {
+      return callback(
+        Object.assign(new Error("5.3.4 Message exceeds maximum size"), {
+          responseCode: 552,
+        }),
+      );
+    }
+    if (err) {
+      console.error("Failed to parse email data");
+      return callback(err);
+    }
+
+    if (!session.user) {
+      console.error("No API key found in session");
+      return callback(new Error("No API key found in session"));
+    }
+
+    const forwarded = extractForwardedHeaders(parsed.headerLines);
+    const recipients = session.envelope.rcptTo.map((r) => r.address);
+    const sender = Array.isArray(parsed.from)
+      ? parsed.from.map((addr) => addr.text).join(", ")
+      : parsed.from?.text;
+    let route: ReturnType<ReturnType<typeof readPolicy>["select"]> | undefined;
+    let delivery;
+    try {
+      route = policy?.select(session, parsed);
+      delivery =
+        route && envelopeKey
+          ? prepareEnvelope(
+              parsed,
+              recipients,
+              route.alias ?? sender!,
+              envelopeKey,
+              forwarded,
+            )
+          : { ...resolveRecipients(parsed, recipients), headers: forwarded };
+    } catch {
+      return callback(
+        Object.assign(new Error("Invalid sender or envelope"), {
+          responseCode: 550,
+        }),
+      );
+    }
+    const emailObject = {
+      ...delivery,
+      from: route?.alias ?? sender,
+      subject: parsed.subject,
+      text: parsed.text,
+      html: parsed.html,
+      replyTo: parsed.replyTo?.text,
+      attachments:
+        parsed.attachments.length > 0
+          ? parsed.attachments.map((attachment, index) => ({
+              filename: attachment.filename || `attachment-${index + 1}`,
+              content: attachment.content.toString("base64"),
+            }))
+          : undefined,
+    };
+
+    sendEmailToUseSend(
+      emailObject,
+      route?.apiKey ?? session.user,
+      parsed.messageId,
+    )
+      .then((id) => {
+        if (policy && route && Array.isArray(delivery.to))
+          policy.record(route.owner, id, delivery.to);
+      })
+      .then(
+        () => callback(),
+        (error) => {
+          const responseCode = error?.responseCode === 550 ? 550 : 451;
+          callback(
+            Object.assign(new Error("Delivery submission failed"), {
+              responseCode,
+            }),
+          );
+        },
+      );
+  });
+}
+
 const initialCerts = loadCertificates();
 
 const serverOptions: SMTPServerOptions = {
   secure: false,
   key: initialCerts.key,
   cert: initialCerts.cert,
-  onData(
-    stream: Readable,
-    session: SMTPServerSession,
-    callback: (error?: Error) => void,
-  ) {
-    console.log("Receiving email data..."); // Debug statement
-    const input = limitData(stream, maxBytes);
-    simpleParser(input.stream, (err, parsed) => {
-      if (input.exceeded()) {
-        return callback(
-          Object.assign(new Error("5.3.4 Message exceeds maximum size"), {
-            responseCode: 552,
-          }),
-        );
-      }
-      if (err) {
-        console.error("Failed to parse email data");
-        return callback(err);
-      }
-
-      if (!session.user) {
-        console.error("No API key found in session");
-        return callback(new Error("No API key found in session"));
-      }
-
-      const forwarded = extractForwardedHeaders(parsed.headerLines);
-      const recipients = session.envelope.rcptTo.map((r) => r.address);
-      const sender = Array.isArray(parsed.from)
-        ? parsed.from.map((addr) => addr.text).join(", ")
-        : parsed.from?.text;
-      let route:
-        ReturnType<ReturnType<typeof readPolicy>["select"]> | undefined;
-      let delivery;
-      try {
-        route = policy?.select(session, parsed);
-        delivery =
-          route && envelopeKey
-            ? prepareEnvelope(
-                parsed,
-                recipients,
-                route.alias ?? sender!,
-                envelopeKey,
-                forwarded,
-              )
-            : { ...resolveRecipients(parsed, recipients), headers: forwarded };
-      } catch {
-        return callback(
-          Object.assign(new Error("Invalid sender or envelope"), {
-            responseCode: 550,
-          }),
-        );
-      }
-      const emailObject = {
-        ...delivery,
-        from: route?.alias ?? sender,
-        subject: parsed.subject,
-        text: parsed.text,
-        html: parsed.html,
-        replyTo: parsed.replyTo?.text,
-        attachments:
-          parsed.attachments.length > 0
-            ? parsed.attachments.map((attachment, index) => ({
-                filename: attachment.filename || `attachment-${index + 1}`,
-                content: attachment.content.toString("base64"),
-              }))
-            : undefined,
-      };
-
-      sendEmailToUseSend(
-        emailObject,
-        route?.apiKey ?? session.user,
-        parsed.messageId,
-      )
-        .then((id) => {
-          if (policy && route && Array.isArray(delivery.to))
-            policy.record(route.owner, id, delivery.to);
-        })
-        .then(
-          () => callback(),
-          (error) => {
-            const responseCode = error?.responseCode === 550 ? 550 : 451;
-            callback(
-              Object.assign(new Error("Delivery submission failed"), {
-                responseCode,
-              }),
-            );
-          },
-        );
-    });
+  onData(stream, session, callback) {
+    if (dataQueue) {
+      return dataQueue.submit(
+        stream,
+        (done) => acceptData(stream, session, done),
+        callback,
+      );
+    }
+    acceptData(stream, session, callback);
   },
   onAuth(auth, session: any, callback: (error?: Error, user?: any) => void) {
     if (

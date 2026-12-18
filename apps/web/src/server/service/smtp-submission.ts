@@ -89,7 +89,11 @@ export async function persistSubmission(
       VALUES (${email.id},${teamId},${keyHash},${receipt.bodyHash},${digest},${region})`;
       return { email, created: true };
     },
-    { isolationLevel: "ReadCommitted" },
+    {
+      isolationLevel: "ReadCommitted",
+      // Keep the claim and message atomic even with large base64 payloads.
+      ...(process.env.USESEND_SERIALIZE_MAIL === "1" ? { timeout: 20_000 } : {}),
+    },
   );
 }
 

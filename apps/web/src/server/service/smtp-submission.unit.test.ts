@@ -44,6 +44,19 @@ describe("private SMTP outbox", () => {
     db.email.findUnique.mockResolvedValue(email);
     queue.exists.mockResolvedValue(false);
   });
+  it("uses a bounded longer transaction for the serialized relay", async () => {
+    vi.stubEnv("USESEND_SERIALIZE_MAIL", "1");
+    try {
+      db.$queryRaw.mockResolvedValue([]);
+      await persistSubmission(4, "test", receipt, async () => email);
+      expect(db.$transaction).toHaveBeenLastCalledWith(expect.any(Function), {
+        timeout: 20_000,
+        isolationLevel: "ReadCommitted",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it.each([
     { latestStatus: "DELIVERY_DELAYED" },
     { latestStatus: "FAILED" },

@@ -104,3 +104,9 @@ The worker counts the complete MIME stream produced by Nodemailer. It stops at t
 A short message can fit roughly 29 MB of binary files after base64 and line wrapping. Allow space for HTML, signatures and inline images. The API accepts up to ten attachments. Rebuilding the message can increase its size after SMTP acceptance. In that case a private delivery records a terminal local failure and does not retry. A provider acceptance with a lost response remains ambiguous and follows the normal receipt policy.
 
 Upgrade the worker first. Check proxy limits, timeouts, database, queue, and memory headroom under representative concurrency before raising SMTP ingress. Multiple copies of attachment data may coexist during parsing and JSON serialization. Test both the SMTP and API path with a local provider simulator. Drain jobs before rolling back.
+
+## Constrained relay hosts
+
+For a dedicated transactional relay, set `USESEND_SERIALIZE_MAIL=1` on **both** the SMTP and web processes. A single SMTP process parses and submits one DATA stream at a time. Up to four additional streams wait with backpressure for at most 60 seconds. Overload returns a temporary 451. Configure upstream timeouts accordingly. The relay waits up to 45 seconds for its HTTP request, and the private receipt transaction has a 20 second timeout. A lost response still requires the original retry identity.
+
+The web process uses one transactional worker slot per region, including after a quota refresh. Marketing, other regions, additional processes and direct HTTP ingress remain independent. This limits peak work on a small host at the cost of throughput. It does not guarantee a fixed memory ceiling.

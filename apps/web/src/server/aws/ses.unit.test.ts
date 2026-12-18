@@ -1,6 +1,11 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { SendEmailCommand, SESv2Client } from "@aws-sdk/client-sesv2";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  collectMime,
+  MessageTooLargeError,
+  SES_MAX_MIME_BYTES,
+} from "./message-size";
 import { sendRawEmail } from "~/server/aws/ses";
 
 vi.mock("~/env", () => ({ env: {} }));
@@ -64,6 +69,54 @@ describe("sendRawEmail", () => {
     };
   }
 
+  it("counts exact MIME bytes across chunks, including non-ASCII", async () => {
+    const three = async function* () {
+      yield Buffer.from("é");
+      yield Buffer.from("x");
+    };
+    expect(SES_MAX_MIME_BYTES).toBe(40_000_000);
+    expect((await collectMime(three(), 3)).toString()).toBe("éx");
+    await expect(collectMime(three(), 2)).rejects.toBeInstanceOf(
+      MessageTooLargeError,
+    );
+  });
+  it("blocks an oversized final MIME before any provider call", async () => {
+    await expect(
+      buildRawMessage({
+        attachments: [
+          {
+            filename: "large.pdf",
+            content: Buffer.alloc(30_000_000).toString("base64"),
+          },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(MessageTooLargeError);
+    expect(sendSpy).not.toHaveBeenCalled();
+  }, 30000);
+  it("allows a 29 MB attachment when it fits the final MIME budget", async () => {
+    const { input } = await buildRawMessage({
+      attachments: [
+        {
+          filename: "large.pdf",
+          content: Buffer.alloc(29_000_000).toString("base64"),
+        },
+      ],
+    });
+    const size = input.Content!.Raw!.Data!.byteLength;
+    expect(size).toBeGreaterThan(39_000_000);
+    expect(size).toBeLessThanOrEqual(SES_MAX_MIME_BYTES);
+  }, 30000);
+  it("accepts the exact SES budget and refuses one byte more", async () => {
+    const whole = Buffer.alloc(SES_MAX_MIME_BYTES);
+    async function* message(extra: boolean) {
+      yield whole;
+      if (extra) yield Buffer.from("x");
+    }
+    expect((await collectMime(message(false))).length).toBe(SES_MAX_MIME_BYTES);
+    await expect(collectMime(message(true))).rejects.toBeInstanceOf(
+      MessageTooLargeError,
+    );
+  }, 30000);
   it("passes configuration set and tenant to SES", async () => {
     const { input } = await buildRawMessage();
 

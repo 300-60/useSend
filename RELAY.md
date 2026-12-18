@@ -94,3 +94,13 @@ A receipt establishes acceptance only. Delivery events need their own
 reconciliation. A message missing from the snapshot cannot be reconstructed
 from fingerprints. A simultaneous loss or rollback of the independent
 journal and the database requires an offline reconciliation.
+
+## Message size
+
+The SMTP server keeps the existing 10 MiB default. Set `USESEND_SMTP_MAX_BYTES=40000000` on the SMTP process to opt in to the full decimal 40 MB budget. The accepted range is 1 through 40,000,000 bytes. Restart the SMTP process after changing this setting. The relay advertises SIZE and checks the actual DATA stream even when the sender omits SIZE. It drains oversized messages and returns 552 without submitting an API request.
+
+The worker counts the complete MIME stream produced by Nodemailer. It stops at the first byte over 40,000,000, before handing the message to the provider. This counts the headers, body, MIME boundaries and encoded attachments once. The AWS SDK wraps the raw MIME for transport separately. See [SES sending quotas](https://docs.aws.amazon.com/ses/latest/dg/quotas.html). This is a decimal interpretation of the published quota. Validate against the target provider before changing this ceiling.
+
+A short message can fit roughly 29 MB of binary files after base64 and line wrapping. Allow space for HTML, signatures and inline images. The API accepts up to ten attachments. Rebuilding the message can increase its size after SMTP acceptance. In that case a private delivery records a terminal local failure and does not retry. A provider acceptance with a lost response remains ambiguous and follows the normal receipt policy.
+
+Upgrade the worker first. Check proxy limits, timeouts, database, queue, and memory headroom under representative concurrency before raising SMTP ingress. Multiple copies of attachment data may coexist during parsing and JSON serialization. Test both the SMTP and API path with a local provider simulator. Drain jobs before rolling back.

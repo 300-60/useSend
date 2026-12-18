@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MessageTooLargeError } from "../aws/message-size";
 import type { Processor } from "bullmq";
 
 const {
@@ -376,6 +377,16 @@ describe("EmailQueueService send retries", () => {
           }),
         }),
       );
+    });
+    it("marks a local size refusal as terminal without waiting for a receipt", async () => {
+      mockSendRawEmail.mockRejectedValueOnce(new MessageTooLargeError());
+      await run();
+      expect(mockDb.emailEvent.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          status: "FAILED",
+          data: { error: new MessageTooLargeError().message },
+        }),
+      });
     });
     it("still reports a definitive provider rejection", async () => {
       mockSendRawEmail.mockRejectedValueOnce(terminalError);

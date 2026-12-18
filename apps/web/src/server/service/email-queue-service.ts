@@ -1,4 +1,5 @@
 import { reserveDelivery, type Permit } from "./smtp-journal";
+import { MessageTooLargeError } from "../aws/message-size";
 import { definitiveRejection, refusedBeforeSend } from "../aws/delivery-retry";
 import { Queue, UnrecoverableError, Worker } from "bullmq";
 import { env } from "~/env";
@@ -690,8 +691,10 @@ async function executeEmail(job: QueueEmailJob) {
         if (!reset.count) return;
         // Fall through to the normal retry/backoff and logging below.
       } else {
+        const oversized = error instanceof MessageTooLargeError;
         const rejected =
-          !accepted && (refusal || throttle || definitiveRejection(error));
+          !accepted &&
+          (oversized || refusal || throttle || definitiveRejection(error));
         if (rejected && permit)
           await permit
             .finish("refused")
@@ -703,7 +706,7 @@ async function executeEmail(job: QueueEmailJob) {
             );
         const status = rejected ? "FAILED" : "DELIVERY_DELAYED";
         const data = rejected
-          ? { error: "Provider refused submission" }
+          ? { error: oversized ? error.message : "Provider refused submission" }
           : {
               delayType: "ProviderReceiptPending",
               delayedRecipients: [],

@@ -9,7 +9,10 @@ import { readPolicy } from "./relay-policy";
 import { resolveRecipients } from "./recipients";
 import { TlsReloader, parseReloadInterval } from "./tls-reloader";
 
+import { limitData, smtpSizeLimit } from "./message-size";
+
 dotenv.config();
+const maxBytes = smtpSizeLimit(process.env.USESEND_SMTP_MAX_BYTES);
 
 const AUTH_USERNAME = process.env.SMTP_AUTH_USERNAME ?? "usesend";
 const BASE_URL =
@@ -94,7 +97,15 @@ const serverOptions: SMTPServerOptions = {
     callback: (error?: Error) => void,
   ) {
     console.log("Receiving email data..."); // Debug statement
-    simpleParser(stream, (err, parsed) => {
+    const input = limitData(stream, maxBytes);
+    simpleParser(input.stream, (err, parsed) => {
+      if (input.exceeded()) {
+        return callback(
+          Object.assign(new Error("5.3.4 Message exceeds maximum size"), {
+            responseCode: 552,
+          }),
+        );
+      }
       if (err) {
         console.error("Failed to parse email data");
         return callback(err);
@@ -188,7 +199,7 @@ const serverOptions: SMTPServerOptions = {
       callback(new Error("Invalid username or password"));
     }
   },
-  size: 10485760,
+  size: maxBytes,
 };
 
 function startServers() {

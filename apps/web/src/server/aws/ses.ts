@@ -21,6 +21,7 @@ import { getAwsCredentialOptions } from "~/server/aws/credentials";
 import { EmailContent } from "~/types";
 import { logger } from "../logger/log";
 import { buildHeaders } from "~/server/utils/email-headers";
+import { collectMime } from "./message-size";
 import { renderEnvelope } from "./relay-envelope";
 import { parseFromAddress } from "~/server/utils/from-address";
 
@@ -248,11 +249,7 @@ export async function sendRawEmail({
       }),
     });
 
-  const chunks = [];
-  for await (const chunk of messageStream) {
-    chunks.push(chunk);
-  }
-  const finalMessageData = Buffer.concat(chunks);
+  const finalMessageData = await collectMime(messageStream);
 
   const command = new SendEmailCommand({
     ...(delivery ? { Destination: delivery.destination } : {}),
